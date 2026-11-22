@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cdktr_core::{
     models::AgentMeta,
-    utils::data_structures::{AgentPriorityQueue, AsyncQueue},
+    utils::data_structures::{AgentRegistry, AsyncQueue},
 };
 use cdktr_db::DBClient;
 use cdktr_workflow::{Workflow, WorkflowStore};
@@ -23,7 +23,7 @@ pub mod helpers;
 pub struct PrincipalServer {
     #[allow(dead_code)]
     instance_id: String,
-    live_agents: AgentPriorityQueue,
+    live_agents: AgentRegistry,
     task_queue: AsyncQueue<Workflow>,
     workflows: WorkflowStore,
     db_client: DBClient,
@@ -35,7 +35,7 @@ impl PrincipalServer {
     pub fn new(instance_id: String, workflows: WorkflowStore, db_client: DBClient) -> Self {
         Self {
             instance_id,
-            live_agents: AgentPriorityQueue::new(),
+            live_agents: AgentRegistry::new(),
             task_queue: AsyncQueue::new(),
             workflows,
             db_client,
@@ -63,7 +63,7 @@ impl PrincipalServer {
     pub fn get_agent_tracking(
         &self,
     ) -> (
-        AgentPriorityQueue,
+        AgentRegistry,
         Arc<tokio::sync::Mutex<HashMap<String, HashSet<String>>>>,
         DBClient,
     ) {

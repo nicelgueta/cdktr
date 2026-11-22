@@ -5,7 +5,7 @@ use cdktr_api::models::{AgentInfo, ClientResponseMessage, TaskStatusUpdate, Work
 use cdktr_core::{
     exceptions::GenericError,
     models::RunStatus,
-    utils::data_structures::{AgentPriorityQueue, AsyncQueue},
+    utils::data_structures::{AgentRegistry, AsyncQueue},
 };
 use cdktr_db::DBClient;
 use cdktr_workflow::{Workflow, WorkflowStore};
@@ -150,7 +150,7 @@ pub async fn handle_get_recent_workflow_statuses(
 
 /// Handler to get all registered agents with their metadata
 pub async fn handle_get_registered_agents(
-    live_agents: AgentPriorityQueue,
+    live_agents: AgentRegistry,
 ) -> (ClientResponseMessage, usize) {
     let agents = live_agents.get_all_agents().await;
 

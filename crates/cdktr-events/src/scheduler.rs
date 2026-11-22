@@ -26,11 +26,45 @@ use crate::traits::EventListener;
 /// to read diesel async) to poll the DB for schedules and when it finds flows that
 /// are supposed to start within the next poll interval it queues them in order of
 /// earliest to latest
+/// All mutable scheduler state lives behind one lock so the run loop and the
+/// refresh loop can never take locks in different orders (and deadlock).
+struct SchedulerState {
+    workflows: HashMap<String, Workflow>,
+    /// min-heap via negated unix-millis start time
+    queue: BinaryHeap<(i64, String)>,
+    /// the queue head that was last logged, so each upcoming run is logged once
+    last_logged: Option<(i64, String)>,
+}
+impl SchedulerState {
+    /// Pops the head of the queue if it is due.
+    fn pop_if_due(&mut self, now_millis: i64) -> Option<String> {
+        let (neg_ts, _) = self.queue.peek()?;
+        if -*neg_ts <= now_millis {
+            self.queue.pop().map(|(_, id)| id)
+        } else {
+            None
+        }
+    }
+
+    fn log_next_once(&mut self) {
+        if let Some(top) = self.queue.peek() {
+            if self.last_logged.as_ref() != Some(top) {
+                info!(
+                    "Next task `{}` scheduled to run:  {}",
+                    top.1,
+                    DateTime::from_timestamp_millis(-top.0)
+                        .map(|dt| dt.to_rfc2822())
+                        .unwrap_or_else(|| "<invalid time>".to_string())
+                );
+                self.last_logged = Some(top.clone());
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Scheduler {
-    workflows_ptr: Arc<Mutex<HashMap<String, Workflow>>>,
-    schedule_priority_queue_ptr: Arc<Mutex<BinaryHeap<(i64, String)>>>,
-    next_peek: Arc<Mutex<(String, i64, bool)>>, // task_id, unix timestamp for start, has been logged
+    state: Arc<Mutex<SchedulerState>>,
     connection: PrincipalConnection,
 }
 
@@ -42,58 +76,34 @@ impl EventListener for Scheduler {
             usize
         ) as u64);
         loop {
-            while !self.next_workflow_ready().await {
-                let mut next_peek_lock = self.next_peek.lock().await;
-                let logged_to_console = next_peek_lock.2;
-                if !logged_to_console {
-                    (*next_peek_lock).2 = true;
-                    info!(
-                        "Next task `{}` scheduled to run:  {}",
-                        next_peek_lock.0,
-                        DateTime::from_timestamp_millis(next_peek_lock.1)
-                            .unwrap()
-                            .to_rfc2822()
-                    );
-                };
-                drop(next_peek_lock); // release the lock before sleeping
+            let workflow_id = loop {
+                {
+                    let mut state = self.state.lock().await;
+                    if let Some(id) = state.pop_if_due(Utc::now().timestamp_millis()) {
+                        break id;
+                    }
+                    state.log_next_once();
+                } // release the lock before sleeping
                 sleep(poll_duration).await;
-            }
-            let workflow_id = {
-                let mut pqlock = self.schedule_priority_queue_ptr.lock().await;
-                pqlock.pop().unwrap().1
-            };
-            {
-                let next_peek_lock = self.next_peek.lock().await;
-                if next_peek_lock.0 != workflow_id {
-                    return Err(GenericError::RuntimeError(format!(
-                        "Popped wrong workflow from the priority queue. Expected {} but got {}",
-                        next_peek_lock.0, workflow_id
-                    )));
-                }
             };
             info!("Staging scheduled task: {}", &workflow_id);
             self.run_workflow(&workflow_id).await?;
 
             // add the next run of the same workflow back to priority queue
-            {
-                // lock holds for duration of usage to avoid a refresh coinciding
-                let workflows = self.workflows_ptr.lock().await;
-                let workflow = workflows.get(&workflow_id).unwrap();
-                match workflow.cron() {
-                    Some(cron) => {
-                        let next_run = Self::next_run_from_cron(cron, Ok(Utc::now()))?;
-                        // invert the timestamp to make a min heap
-                        let q_top = {
-                            let mut pqlock = self.schedule_priority_queue_ptr.lock().await;
-                            pqlock.push((-next_run.timestamp_millis(), workflow_id));
-                            // update the peek
-                            pqlock.peek().unwrap().clone()
-                        };
-                        *self.next_peek.lock().await = (q_top.1, -q_top.0, false);
-                    }
-                    None => continue,
-                };
+            let mut state = self.state.lock().await;
+            // a refresh while the run was being sent may already have re-queued it
+            if state.queue.iter().any(|(_, id)| id == &workflow_id) {
+                continue;
             }
+            let cron = match state.workflows.get(&workflow_id).and_then(|w| w.cron()) {
+                Some(cron) => cron.clone(),
+                None => continue,
+            };
+            let next_run = Self::next_run_from_cron(&cron, Ok(Utc::now()))?;
+            // invert the timestamp to make a min heap
+            state
+                .queue
+                .push((-next_run.timestamp_millis(), workflow_id));
         }
     }
 
@@ -121,21 +131,18 @@ impl Scheduler {
             "Scheduler found {} workflows with active schedules",
             workflows_len
         );
-        let schedule_priority_queue = Self::build_schedule_queue(&workflows)?;
-        let workflows_ptr = Arc::new(Mutex::new(workflows));
-        if schedule_priority_queue.is_empty() {
+        let queue = Self::build_schedule_queue(&workflows)?;
+        if queue.is_empty() {
             return Err(GenericError::NoDataException(
                 "No workflows have valid schedules. Scheduler cannot run".to_string(),
             ));
         };
-        // flip sign to get the original value
-        let q_top = schedule_priority_queue.peek().unwrap();
-        let next_peek = Arc::new(Mutex::new((q_top.1.clone(), -q_top.0, false)));
-        let schedule_priority_queue_ptr = Arc::new(Mutex::new(schedule_priority_queue));
         Ok(Self {
-            workflows_ptr,
-            schedule_priority_queue_ptr,
-            next_peek,
+            state: Arc::new(Mutex::new(SchedulerState {
+                workflows,
+                queue,
+                last_logged: None,
+            })),
             connection,
         })
     }
@@ -209,13 +216,8 @@ impl Scheduler {
         });
     }
 
-    async fn next_workflow_ready(&self) -> bool {
-        self.next_peek.lock().await.1 - Utc::now().timestamp_millis() <= 0
-    }
-
     async fn workflows_match(&self, incoming_workflows: &HashMap<String, Workflow>) -> bool {
-        let workflows_lock = self.workflows_ptr.lock().await;
-        &*workflows_lock == incoming_workflows
+        &self.state.lock().await.workflows == incoming_workflows
     }
 
     async fn update_schedule_priority_queue(
@@ -223,19 +225,16 @@ impl Scheduler {
         incoming_workflows: HashMap<String, Workflow>,
     ) -> Result<(), GenericError> {
         debug!("Updating workflow scheduling priority queue");
-        let mut pqlock = self.schedule_priority_queue_ptr.lock().await;
-        *pqlock = Scheduler::build_schedule_queue(&incoming_workflows)?;
+        let queue = Scheduler::build_schedule_queue(&incoming_workflows)?;
+        if queue.is_empty() {
+            return Err(GenericError::NoDataException(
+                "No workflows have valid schedules. Scheduler cannot run".to_string(),
+            ));
+        }
+        let mut state = self.state.lock().await;
+        state.queue = queue;
+        state.workflows.extend(incoming_workflows); // will override where key already exists
         debug!("PQ rebuilt");
-        (*self.workflows_ptr.lock().await).extend(incoming_workflows.into_iter()); // will override where key already exists
-        let q_top = match pqlock.peek() {
-            Some(top) => top,
-            None => {
-                return Err(GenericError::NoDataException(
-                    "No workflows have valid schedules. Scheduler cannot run".to_string(),
-                ));
-            }
-        };
-        *self.next_peek.lock().await = (q_top.1.clone(), -q_top.0, false);
         Ok(())
     }
 }
@@ -369,6 +368,23 @@ tasks:
         let workflows: HashMap<String, Workflow> = HashMap::new();
         let queue = Scheduler::build_schedule_queue(&workflows).unwrap();
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn test_pop_if_due() {
+        let mut queue = BinaryHeap::new();
+        queue.push((-2000, "later".to_string()));
+        queue.push((-1000, "sooner".to_string()));
+        let mut state = SchedulerState {
+            workflows: HashMap::new(),
+            queue,
+            last_logged: None,
+        };
+        assert_eq!(state.pop_if_due(999), None);
+        assert_eq!(state.pop_if_due(1000), Some("sooner".to_string()));
+        assert_eq!(state.pop_if_due(1500), None);
+        assert_eq!(state.pop_if_due(5000), Some("later".to_string()));
+        assert_eq!(state.pop_if_due(5000), None);
     }
 
     #[tokio::test]

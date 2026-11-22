@@ -155,6 +155,30 @@ impl WorkFlowDAG {
         Ok(deps)
     }
 
+    /// Distinct tasks that `task_id` depends on directly.
+    pub fn get_parents(&self, task_id: &str) -> Result<Vec<&String>, GenericError> {
+        let nix = self.task_id_node_ix_map.get(task_id).ok_or_else(|| {
+            GenericError::RuntimeError(format!("task id {} does not exist", task_id))
+        })?;
+        let mut parents: Vec<&String> = Vec::new();
+        let mut walker = self.inner.parents(*nix);
+        while let Some((_edge_i, node_i)) = walker.walk_next(&self.inner) {
+            let p = self
+                .inner
+                .node_weight(node_i)
+                .expect("Should have a node if iterating over dag");
+            if !parents.contains(&p) {
+                parents.push(p);
+            }
+        }
+        Ok(parents)
+    }
+
+    /// All task ids in the DAG.
+    pub fn task_ids(&self) -> Vec<&String> {
+        self.task_id_node_ix_map.keys().collect()
+    }
+
     pub fn node_count(&self) -> usize {
         self.inner.node_count()
     }

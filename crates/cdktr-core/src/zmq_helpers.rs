@@ -281,11 +281,18 @@ async fn connection_actor(uri: String, mut rx: mpsc::Receiver<ConnectionRequest>
     while let Some((msg, reply_tx)) = rx.recv().await {
         if dealer.is_none() {
             info!("(Re)connecting DEALER to {}", uri);
-            match get_zmq_dealer(&uri).await {
-                Ok(d) => dealer = Some(d),
-                Err(e) => {
+            // zeromq's connect() retries refused connections forever, so it
+            // must be bounded or every caller hangs while the principal is down.
+            match timeout(get_default_zmq_timeout(), get_zmq_dealer(&uri)).await {
+                Ok(Ok(d)) => dealer = Some(d),
+                Ok(Err(e)) => {
                     error!("Failed to connect DEALER to {}: {}", uri, e);
                     let _ = reply_tx.send(Err(e));
+                    continue;
+                }
+                Err(_) => {
+                    warn!("Timed out connecting DEALER to {}", uri);
+                    let _ = reply_tx.send(Err(GenericError::ZMQTimeoutError));
                     continue;
                 }
             }
@@ -435,6 +442,24 @@ mod tests {
         let endpoint = get_server_tcp_uri(&host, port);
         // push created before pull so won't connect properly to pull-bound port
         assert!(get_zmq_push(&endpoint).await.is_err())
+    }
+
+    /// With nothing listening, `request()` must fail rather than hang in
+    /// zeromq's connect-forever loop.
+    #[tokio::test]
+    async fn test_principal_connection_errors_when_server_down() {
+        // grab a free port, then release it so nothing is listening
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port() as usize;
+        let conn = PrincipalConnection::new("127.0.0.1", port);
+        let deadline = get_default_zmq_timeout() + Duration::from_secs(2);
+        let res = timeout(deadline, conn.request(ZmqMessage::from("PING")))
+            .await
+            .expect("request() hung instead of returning an error");
+        assert!(matches!(res, Err(GenericError::ZMQTimeoutError)));
     }
 
     #[test]

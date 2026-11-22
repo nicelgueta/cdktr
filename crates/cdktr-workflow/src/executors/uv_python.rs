@@ -4,11 +4,7 @@ use async_trait::async_trait;
 use cdktr_core::models::{FlowExecutionResult, traits};
 use log::info;
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    sync::mpsc::Sender,
-};
+use tokio::{process::Command, sync::mpsc::Sender};
 
 /// Special executor for running python scripts using uv
 /// to manage custom package installs and virtualenvs
@@ -63,30 +59,7 @@ impl traits::Executor for UvPythonTask {
         info!("Starting UV Python process: {:?}", cmd);
 
         match child_process {
-            Ok(mut child) => {
-                // handle process
-                let stdout = child.stdout.take().expect("unable to acquire stdout");
-                let stderr = child.stderr.take().expect("unable to acquire stderr");
-                let mut stdout_reader = BufReader::new(stdout).lines();
-                let mut stderr_reader = BufReader::new(stderr).lines();
-
-                while let Some(line) = stdout_reader.next_line().await.unwrap() {
-                    stdout_tx.send(line).await.unwrap();
-                }
-                while let Some(line) = stderr_reader.next_line().await.unwrap() {
-                    stderr_tx.send(line).await.unwrap()
-                }
-                match child.wait().await {
-                    Ok(exit_status) => match exit_status.success() {
-                        true => FlowExecutionResult::SUCCESS,
-                        false => FlowExecutionResult::FAILURE("Process failed".to_string()),
-                    },
-                    Err(e) => FlowExecutionResult::CRASHED(format!(
-                        "Process failed to exit cleanly - {}",
-                        e.to_string()
-                    )),
-                }
-            }
+            Ok(child) => super::run_child(child, stdout_tx, stderr_tx).await,
             Err(e) => {
                 // check for errors starting up the process
                 let error_msg = e.to_string();

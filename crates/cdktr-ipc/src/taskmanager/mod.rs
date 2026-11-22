@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use task_tracker::TaskTracker;
 use task_tracker::ThreadSafeTaskTracker;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
@@ -41,12 +41,23 @@ impl TaskExecutionHandle {
         }
     }
 
-    pub async fn wait_stdout(&mut self) -> Option<String> {
-        self.stdout_receiver.recv().await
+    /// Next line from either stream, whichever arrives first. Returns `None`
+    /// once both streams are closed.
+    pub async fn next_output(&mut self) -> Option<TaskOutput> {
+        // a closed channel yields `None`, which disables its branch; `else`
+        // runs once both are closed
+        tokio::select! {
+            Some(msg) = self.stdout_receiver.recv() => Some(TaskOutput::Stdout(msg)),
+            Some(msg) = self.stderr_receiver.recv() => Some(TaskOutput::Stderr(msg)),
+            else => None,
+        }
     }
-    pub async fn wait_stderr(&mut self) -> Option<String> {
-        self.stderr_receiver.recv().await
-    }
+}
+
+#[derive(Debug)]
+pub enum TaskOutput {
+    Stdout(String),
+    Stderr(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,12 +84,13 @@ impl TaskManagerError {
 /// - `instance_id`: A `String` identifier for the instance of `TaskManager`. This can be used to differentiate between multiple instances.
 /// - `max_concurrency`: The maximum number of workflows that a single agent can handle simultaneously. Also applies to tasks within workflows
 ///     where multpple tasks can be executed in parallel.
-/// - `workflow_counter`: An `Arc<Mutex<usize>>` that safely counts the number of active threads. This is shared across tasks to ensure thread-safe updates.
+/// - `workflow_slots`: A semaphore with `max_concurrent_workflows` permits. Each running workflow owns one
+///     permit, which is released when its task ends by any route (return, error or panic).
 ///
 pub struct TaskManager {
     instance_id: String,
     max_concurrent_workflows: usize,
-    workflow_counter: Arc<Mutex<usize>>,
+    workflow_slots: Arc<Semaphore>,
     principal_client: PrincipalClient,
     name_gen: Arc<Mutex<EternalSlugGenerator>>,
     logs_socket: Arc<Mutex<PushSocket>>,
@@ -93,7 +105,7 @@ impl TaskManager {
         Self {
             instance_id,
             max_concurrent_workflows,
-            workflow_counter: Arc::new(Mutex::new(0)),
+            workflow_slots: Arc::new(Semaphore::new(max_concurrent_workflows)),
             principal_client,
             name_gen: Arc::new(Mutex::new(EternalSlugGenerator::new(2).unwrap())),
             logs_socket,
@@ -134,7 +146,7 @@ impl TaskManager {
             //TODO: currently just aborts on errors - maybe split errors up into those that we should fully
             // abort on and others that are fine to re-engage the loop on?
             error!("{}", e.to_string());
-            while *self.workflow_counter.lock().await > 0 {
+            while self.workflow_slots.available_permits() < self.max_concurrent_workflows {
                 warn!(
                     "Tasks still running after principal loss - awaiting completion before aborting"
                 );
@@ -148,32 +160,28 @@ impl TaskManager {
 
     async fn workflow_execution_loop(&mut self) -> Result<(), GenericError> {
         loop {
-            {
-                let counter = self.workflow_counter.lock().await;
-                if *counter >= self.max_concurrent_workflows {
-                    debug!("Max workflows reached - waiting for free slot before requesting");
-                    sleep(WAIT_TASK_SLEEP_INTERVAL_MS).await;
-                    continue;
-                }
+            // wait for a free slot before asking the principal for work. The permit
+            // moves into the workflow task and is released when that task ends,
+            // whichever way it exits, so slots can't leak.
+            if self.workflow_slots.available_permits() == 0 {
+                debug!("Max workflows reached - waiting for free slot before requesting");
             }
-            let workflow_counter = self.workflow_counter.clone();
+            let permit = self
+                .workflow_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("workflow slot semaphore is never closed");
             let logs_socket = self.logs_socket.clone();
-            let workflow_result = self
+            let workflow: cdktr_workflow::Workflow = match self
                 .principal_client
                 .wait_next_workflow(WAIT_TASK_SLEEP_INTERVAL_MS)
-                .await;
-            let workflow: cdktr_workflow::Workflow = {
-                let mut counter = workflow_counter.lock().await;
-                match workflow_result {
-                    Ok(workflow) => {
-                        debug!("Incrementing workflow counter (currently {})", *counter);
-                        *counter += 1;
-                        workflow
-                    }
-                    Err(e) => {
-                        error!("{}", e.to_string());
-                        return Err(e);
-                    }
+                .await
+            {
+                Ok(workflow) => workflow,
+                Err(e) => {
+                    error!("{}", e.to_string());
+                    return Err(e);
                 }
             };
 
@@ -182,6 +190,7 @@ impl TaskManager {
             let workflow_id = workflow.id().clone();
             let name_gen_cl = self.name_gen.clone();
             let _wf_handle: JoinHandle<Result<(), GenericError>> = tokio::spawn(async move {
+                let _permit = permit;
                 let workflow_instance_id = { name_gen_cl.lock().await.next() };
                 if let Err(e) = client
                     .notify_workflow_status(
@@ -196,12 +205,49 @@ impl TaskManager {
                         "Failed to send status update of RUNNING to principal for: {workflow_id}/{workflow_instance_id}. Error: {e}"
                     )
                 };
-                let mut task_tracker = ThreadSafeTaskTracker::from_workflow(&workflow)?;
+                let mut task_tracker = match ThreadSafeTaskTracker::from_workflow(&workflow) {
+                    Ok(tt) => tt,
+                    Err(e) => {
+                        error!(
+                            "Unable to run workflow {}->{}: {}",
+                            workflow.name(),
+                            workflow_instance_id,
+                            e
+                        );
+                        if let Err(e) = client
+                            .notify_workflow_status(
+                                &agent_id,
+                                &workflow_id,
+                                &workflow_instance_id,
+                                RunStatus::FAILED,
+                            )
+                            .await
+                        {
+                            error!(
+                                "Failed to send status update of FAILED to principal for: {workflow_id}/{workflow_instance_id}. Error: {e}"
+                            )
+                        };
+                        return Err(e);
+                    }
+                };
                 if task_tracker.is_finished() {
                     warn!(
                         "Workflow {} doesn't have any tasks defined - skipping",
                         workflow.name()
                     );
+                    if let Err(e) = client
+                        .notify_workflow_status(
+                            &agent_id,
+                            &workflow_id,
+                            &workflow_instance_id,
+                            RunStatus::COMPLETED,
+                        )
+                        .await
+                    {
+                        error!(
+                            "Failed to send status update of COMPLETED to principal for: {workflow_id}/{workflow_instance_id}. Error: {e}"
+                        )
+                    };
                     return Ok(());
                 }
                 let mut read_handles = JoinSet::new();
@@ -218,7 +264,7 @@ impl TaskManager {
                     );
                     let task_execution_id = { name_gen_cl.lock().await.next() };
                     let task_name = task.name().to_string();
-                    client
+                    if let Err(e) = client
                         .notify_task_status(
                             &agent_id,
                             &task_id,
@@ -226,7 +272,12 @@ impl TaskManager {
                             &workflow_instance_id,
                             RunStatus::PENDING,
                         )
-                        .await?;
+                        .await
+                    {
+                        error!(
+                            "Failed to send status update of PENDING to principal for task: {task_id}/{task_execution_id}. Error: {e}"
+                        )
+                    };
                     let mut task_exe = loop {
                         let task_exe_result = run_in_executor(
                             task_tracker.clone(),
@@ -291,25 +342,26 @@ impl TaskManager {
                         let mut task_logger = logs_pub
                             .get_task_logger(&task_name, &task_execution_id)
                             .await;
-                        while let Some(msg) = task_exe.wait_stdout().await {
-                            let log_msg = format!("STDOUT {msg}");
-                            info!("{}", &log_msg);
-                            task_logger.info(&log_msg).await;
-                        }
-                        while let Some(msg) = task_exe.wait_stderr().await {
-                            let log_msg = format!("STDERR {msg}");
-                            error!("{}", &log_msg);
-                            task_logger.error(&log_msg).await;
+                        // drain both streams together: reading one to EOF first would
+                        // let the other's channel fill and stall the child process
+                        while let Some(output) = task_exe.next_output().await {
+                            match output {
+                                TaskOutput::Stdout(msg) => {
+                                    let log_msg = format!("STDOUT {msg}");
+                                    info!("{}", &log_msg);
+                                    task_logger.info(&log_msg).await;
+                                }
+                                TaskOutput::Stderr(msg) => {
+                                    let log_msg = format!("STDERR {msg}");
+                                    error!("{}", &log_msg);
+                                    task_logger.error(&log_msg).await;
+                                }
+                            }
                         }
                         info!("Ended task {task_execution_id} ({task_name})");
                     });
                 }
                 read_handles.join_all().await;
-                {
-                    let mut counter = workflow_counter.lock().await;
-                    debug!("Decrementing workflow counter (currently {})", *counter);
-                    *counter -= 1;
-                }
                 info!(
                     "All tasks for workflow {}->{} complete",
                     workflow.name(),
@@ -395,7 +447,17 @@ async fn run_in_executor(
                     "Failed to send status update of RUNNING to principal for task: {task_id}/{task_execution_id}. Error: {e}"
                 )
             };
-            let flow_result = executable_task.run(stdout_tx, stderr_tx).await;
+            // run the executor in its own task so a panic inside it is caught and
+            // the task is still marked as finished in the tracker (otherwise the
+            // workflow loop would wait on it forever)
+            let flow_result = match tokio::spawn(async move {
+                executable_task.run(stdout_tx, stderr_tx).await
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(e) => FlowExecutionResult::CRASHED(format!("Executor panicked: {e}")),
+            };
             match flow_result {
                 FlowExecutionResult::SUCCESS => {
                     info!(

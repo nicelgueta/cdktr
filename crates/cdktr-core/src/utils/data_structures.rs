@@ -1,6 +1,6 @@
 use crate::{exceptions::GenericError, models::AgentMeta};
 use std::{
-    collections::{BinaryHeap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -105,159 +105,71 @@ impl<T> AsyncQueue<T> {
     }
 }
 
-/// Priority queue used by the Task Router to keep track of agent task counts.
-/// This needs to be slightly more complex than the standard max-heap priority queue
-/// because the time when agents complete tasks cannot be known by the task router, so
-/// we need a hashmap to be able to access agentmeta in O(1) time to make the update.
-/// The issue with this is that we compromise the heap data structure by editing in-place
-/// so to avoid this we'll simulate a decrease-key operation by marking the item as stale
-/// and lazily removing it when/if it gets popped. We mark as stale by removing the item from the
-/// hashmap, so staleness can be determined in O(1) at time of pop. Trade-off here is that we potentially
-/// increase the space complexity of our data structure but benefit from O(log n) inserts instead
-/// of O(n) recreations of the entire tree every time something is updated and amortised
-/// O(1) pops. Since we prioritise speed over space for our principal, this is the chosen approach
+/// Registry of live agents held by the principal.
+///
+/// All state is a single `HashMap<agent_id, AgentMeta>` behind one lock, so
+/// there is no lock ordering to get wrong. `pop` returns the agent with the
+/// highest utilisation (ties go to the most recently pushed) in O(n), which is
+/// fine for the handful of agents a principal tracks.
 #[derive(Clone, Debug)]
-pub struct AgentPriorityQueue {
-    // item(utilisation, unique_id)
-    heap: Arc<Mutex<BinaryHeap<(usize, usize)>>>,
-
-    // unique_id to indicate staleness
-    node_map: Arc<Mutex<HashMap<usize, AgentMeta>>>,
-
-    // uniqueness_map to keep track of the latest
-    // unique id thats being used for each agent
-    u_map: Arc<Mutex<HashMap<String, usize>>>,
+pub struct AgentRegistry {
+    // agent_id -> (push sequence for tie-breaking, meta)
+    agents: Arc<Mutex<HashMap<String, (usize, AgentMeta)>>>,
 }
 
-static UNIQUENESS_COUNTER: AtomicUsize = AtomicUsize::new(1);
+static PUSH_SEQ: AtomicUsize = AtomicUsize::new(1);
 
-impl AgentPriorityQueue {
+impl AgentRegistry {
     pub fn new() -> Self {
         Self {
-            heap: Arc::new(Mutex::new(BinaryHeap::new())),
-            node_map: Arc::new(Mutex::new(HashMap::new())),
-            u_map: Arc::new(Mutex::new(HashMap::new())),
+            agents: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     pub async fn is_empty(&self) -> bool {
-        let heap = self.heap.lock().await;
-        (*heap).is_empty()
+        self.agents.lock().await.is_empty()
     }
 
-    /// push actually needs to handle 3 data structures.
-    /// This needs to generate a unique id that is used
-    /// as a key to the agentmeta hashmap. This key is pushed onto the max-heap along
-    /// with the utilisation generate from the agentmeta which serves as the key attribute
-    /// determining its order in the queue. Then that unique id is inserted into a hasmap with
-    /// the agent_id as the key so that the unique id can be easily retrieved when only the
-    /// agent id is know like incoming requests from the agents to update their status
+    /// Insert or replace the entry for this agent.
     pub async fn push(&mut self, agent_meta: AgentMeta) {
-        let next_id = UNIQUENESS_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let agent_id = agent_meta.agent_id();
-        // add utilisation and agent_id tuple to the max heap
-        {
-            let mut heap = self.heap.lock().await;
-            (*heap).push((agent_meta.utilisation(), next_id));
-        }
-
-        // move agentmeta node to internal map
-        {
-            let mut node_map = self.node_map.lock().await;
-            (*node_map).insert(next_id, agent_meta);
-
-            // remove the now stale entry if it exists to avoid mem leak
-            (*node_map).remove(&{
-                let u_map = self.u_map.lock().await;
-                match u_map.get(&agent_id) {
-                    Some(id) => *id,
-                    None => 0, // no stale entry to remove
-                }
-            });
-        }
-        // move agent id to uniqueness map
-        {
-            let mut u_map = self.u_map.lock().await;
-            (*u_map).insert(agent_id, next_id);
-        }
+        let seq = PUSH_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.agents
+            .lock()
+            .await
+            .insert(agent_meta.agent_id(), (seq, agent_meta));
     }
 
-    /// O(1) pop of the item at the top of the queue and O(1) removals of the items respective
-    /// items in both hashmaps
+    /// Remove and return the agent with the highest utilisation.
     pub async fn pop(&mut self) -> Result<AgentMeta, GenericError> {
-        let mut heap = self.heap.lock().await;
-        loop {
-            if let Some((_utilisation, unique_id)) = (*heap).pop() {
-                // remove item from both the heap and agent_meta hashmap and return the agentmeta
-                let agent_meta = {
-                    let mut node_map = self.node_map.lock().await;
-
-                    // check if item is stale, if so, skip and pop again
-                    if !node_map.contains_key(&unique_id) {
-                        continue;
-                    };
-
-                    node_map
-                        .remove(&unique_id)
-                        .expect("Failed to find node in map when it appeared in max heap")
-                };
-
-                let agent_id = agent_meta.agent_id();
-                // remove from the uniqueness map
-                {
-                    let mut u_map = self.u_map.lock().await;
-                    u_map.remove(&agent_id).expect(
-                        "Failed to remove agent_id entry from u_map when is reference in max-heap",
-                    );
-                }
-                return Ok(agent_meta);
-            } else {
-                return Err(GenericError::MissingAgents);
-            }
-        }
+        let mut agents = self.agents.lock().await;
+        let top_id = agents
+            .iter()
+            .max_by_key(|(_, (seq, meta))| (meta.utilisation(), *seq))
+            .map(|(id, _)| id.clone())
+            .ok_or(GenericError::MissingAgents)?;
+        Ok(agents.remove(&top_id).expect("key was just found").1)
     }
 
-    /// O(1) lookup to update the timestamp. This update doesn't affect its position in the queue
-    /// so is done directly using the hashmap without having to update the uniqueness id
     pub async fn update_timestamp(
         &self,
         agent_id: &str,
         timestamp: i64,
     ) -> Result<(), GenericError> {
-        let u_map = self.u_map.lock().await;
-        match u_map.get(agent_id) {
-            Some(unique_id) => {
-                let mut node_map = self.node_map.lock().await;
-                let agent_meta_res = node_map.get_mut(unique_id);
-                match agent_meta_res {
-                    Some(agent_meta) => {
-                        agent_meta.update_timestamp(timestamp);
-                        Ok(())
-                    }
-                    None => Err(GenericError::MissingAgents),
-                }
+        match self.agents.lock().await.get_mut(agent_id) {
+            Some((_, agent_meta)) => {
+                agent_meta.update_timestamp(timestamp);
+                Ok(())
             }
-            None => return Err(GenericError::MissingAgents),
+            None => Err(GenericError::MissingAgents),
         }
     }
-    /// removes an agentmeta from the queue in O(1) by removing it from the internal node_map which
-    /// effectively marks it as stale on the heap. We also remove from the u_map because this could introduce a memory
-    /// leak if the agent_ids changed regularly and thus the same ids were not re-used in this queue once the agentmeta
-    /// is pushed back
+
     pub async fn remove(&mut self, agent_id: &str) -> Result<AgentMeta, GenericError> {
-        let unique_id = {
-            let mut u_map = self.u_map.lock().await;
-            if let Some(id) = u_map.remove(agent_id) {
-                id
-            } else {
-                return Err(GenericError::MissingAgents);
-            }
-        };
-        let mut node_map = self.node_map.lock().await;
-        let agent_meta_res = node_map.remove(&unique_id);
-        match agent_meta_res {
-            Some(agent_meta) => Ok(agent_meta),
-            None => return Err(GenericError::MissingAgents),
-        }
+        self.agents
+            .lock()
+            .await
+            .remove(agent_id)
+            .map(|(_, meta)| meta)
+            .ok_or(GenericError::MissingAgents)
     }
 
     /// Check if an agent's last heartbeat timestamp is older than the given threshold
@@ -268,18 +180,10 @@ impl AgentPriorityQueue {
         timeout_micros: i64,
         now_micros: i64,
     ) -> Result<bool, GenericError> {
-        let u_map = self.u_map.lock().await;
-        match u_map.get(agent_id) {
-            Some(unique_id) => {
-                let node_map = self.node_map.lock().await;
-                match node_map.get(unique_id) {
-                    Some(agent_meta) => {
-                        let last_ping = agent_meta.get_last_ping_ts();
-                        let elapsed = now_micros - last_ping;
-                        Ok(elapsed > timeout_micros)
-                    }
-                    None => Err(GenericError::MissingAgents),
-                }
+        match self.agents.lock().await.get(agent_id) {
+            Some((_, agent_meta)) => {
+                let elapsed = now_micros - agent_meta.get_last_ping_ts();
+                Ok(elapsed > timeout_micros)
             }
             None => Err(GenericError::MissingAgents),
         }
@@ -288,39 +192,40 @@ impl AgentPriorityQueue {
     /// Get all registered agents. Returns a vector of cloned AgentMeta objects.
     /// This is useful for reporting/monitoring purposes.
     pub async fn get_all_agents(&self) -> Vec<AgentMeta> {
-        let node_map = self.node_map.lock().await;
-        node_map.values().cloned().collect()
+        self.agents
+            .lock()
+            .await
+            .values()
+            .map(|(_, meta)| meta.clone())
+            .collect()
     }
 
-    /// O(log n) ID lookup to update agent utilisation which directly affects its position in the queue. This is
-    /// time complexity can be acheived because we use the hashmap to mutably access the AgentMeta, make the update
-    /// and then push back using .push() which is a O(log n) insert.
+    /// Increment or decrement an agent's running-task count in place.
     pub async fn update_running_tasks(
         &mut self,
         agent_id: &str,
         up: bool,
     ) -> Result<(), GenericError> {
-        let mut agent_meta = self.remove(agent_id).await?;
+        let mut agents = self.agents.lock().await;
+        let (seq, agent_meta) = agents
+            .get_mut(agent_id)
+            .ok_or(GenericError::MissingAgents)?;
         match up {
             true => agent_meta.inc_running_tasks(),
             false => agent_meta.dec_running_tasks(),
         };
-        self.push(agent_meta).await;
+        // keep the old heap's tie-break: most recently updated wins
+        *seq = PUSH_SEQ.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     pub async fn get_agent(&self, agent_id: &str) -> Result<AgentMeta, GenericError> {
-        let u_map = self.u_map.lock().await;
-        match u_map.get(agent_id) {
-            Some(unique_id) => {
-                let node_map = self.node_map.lock().await;
-                match node_map.get(unique_id) {
-                    Some(agent_meta) => Ok(agent_meta.clone()),
-                    None => Err(GenericError::MissingAgents),
-                }
-            }
-            None => Err(GenericError::MissingAgents),
-        }
+        self.agents
+            .lock()
+            .await
+            .get(agent_id)
+            .map(|(_, meta)| meta.clone())
+            .ok_or(GenericError::MissingAgents)
     }
 }
 
@@ -395,7 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_empty() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         assert!(pq.is_empty().await);
 
         let agent = AgentMeta::new("localhost-9999".to_string(), 0);
@@ -405,7 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_basic_apq() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let mut agents = vec![
             AgentMeta::new("localhost-9997".to_string(), 0),
             AgentMeta::new("localhost-9998".to_string(), 0),
@@ -435,7 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_timestamp() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let mut agents = vec![
             AgentMeta::new("localhost-9996".to_string(), 0),
             AgentMeta::new("localhost-9997".to_string(), 0),
@@ -464,7 +369,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_timestamp_not_exist() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let agents = vec![AgentMeta::new("somedude-9999".to_string(), 0)];
         for ag_meta in agents {
             pq.push(ag_meta).await
@@ -475,7 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remove() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let mut agents = vec![
             AgentMeta::new("not-edit-9996".to_string(), 0),
             AgentMeta::new("not-edit-9997".to_string(), 0),
@@ -511,7 +416,7 @@ mod tests {
     }
     #[tokio::test]
     async fn test_update_running_tasks_inc() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let mut agents = vec![
             AgentMeta::new("localhost-9996".to_string(), 0),
             AgentMeta::new("localhost-9997".to_string(), 0),
@@ -536,7 +441,7 @@ mod tests {
     }
     #[tokio::test]
     async fn test_update_running_tasks_dec() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let mut already_running = AgentMeta::new("localhost-9996".to_string(), 0);
         already_running.inc_running_tasks();
 
@@ -572,7 +477,7 @@ mod tests {
     async fn test_update_running_tasks_flow() {
         // this test should show that we can update the utilisation
         // of an item which then changes it's place in the queue
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let mut agents = vec![
             AgentMeta::new("localhost-9996".to_string(), 0),
             AgentMeta::new("localhost-9997".to_string(), 0),
@@ -622,7 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_agent_timed_out_not_timed_out() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let now = 1000000; // 1 second in microseconds
         let agent_meta = AgentMeta::new("localhost-9999".to_string(), now);
         pq.push(agent_meta).await;
@@ -638,7 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_agent_timed_out_is_timed_out() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let now = 1000000; // 1 second in microseconds
         let agent_meta = AgentMeta::new("localhost-9999".to_string(), now);
         pq.push(agent_meta).await;
@@ -654,7 +559,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_agent_timed_out_exact_timeout() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let now = 1000000;
         let agent_meta = AgentMeta::new("localhost-9999".to_string(), now);
         pq.push(agent_meta).await;
@@ -670,7 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_agent_timed_out_agent_not_found() {
-        let pq = AgentPriorityQueue::new();
+        let pq = AgentRegistry::new();
         let timeout_micros = 30_000_000;
         let now = 1000000;
 
@@ -682,7 +587,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_agent_timed_out_after_timestamp_update() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let initial_time = 1000000;
         let agent_meta = AgentMeta::new("localhost-9999".to_string(), initial_time);
         pq.push(agent_meta).await;
@@ -711,14 +616,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_all_agents_empty_queue() {
-        let pq = AgentPriorityQueue::new();
+        let pq = AgentRegistry::new();
         let agents = pq.get_all_agents().await;
         assert_eq!(agents.len(), 0);
     }
 
     #[tokio::test]
     async fn test_get_all_agents_with_agents() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
 
         // Add 3 agents
         let agent1 = AgentMeta::new("agent-1".to_string(), 1000);
@@ -741,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_all_agents_after_removal() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
 
         // Add 3 agents
         pq.push(AgentMeta::new("agent-1".to_string(), 1000)).await;
@@ -762,7 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_agent_exists() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let agent_meta = AgentMeta::new("existing-agent".to_string(), 12345);
         pq.push(agent_meta.clone()).await;
 
@@ -773,32 +678,54 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_memory_leak_on_update_running_tasks() {
-        let mut pq = AgentPriorityQueue::new();
+        let mut pq = AgentRegistry::new();
         let agent_id = "agent-leak-test";
-        let agent_meta = AgentMeta::new(agent_id.to_string(), 0);
-        pq.push(agent_meta).await;
-
-        // add same agent again to check one is made stale
         pq.push(AgentMeta::new(agent_id.to_string(), 0)).await;
 
-        // After updates, only one entry should exist for this agent in both maps
-        {
-            let u_map = pq.u_map.lock().await;
-            let node_map = pq.node_map.lock().await;
-
-            // There should be only one unique_id for this agent_id
-            let unique_id = u_map.get(agent_id).expect("Agent should exist in u_map");
-            // There should be only one AgentMeta for this unique_id
-            assert!(node_map.contains_key(unique_id));
-            assert_eq!(u_map.len(), 1);
-            assert_eq!(node_map.len(), 1);
+        // re-registering the same agent replaces its entry
+        pq.push(AgentMeta::new(agent_id.to_string(), 0)).await;
+        for _ in 0..1000 {
+            pq.update_running_tasks(agent_id, true).await.unwrap();
+            pq.update_running_tasks(agent_id, false).await.unwrap();
         }
+        assert_eq!(pq.agents.lock().await.len(), 1);
 
-        // Remove the agent and ensure both maps are empty
         pq.remove(agent_id).await.unwrap();
-        let u_map = pq.u_map.lock().await;
-        let node_map = pq.node_map.lock().await;
-        assert!(!u_map.contains_key(agent_id));
-        assert!(!node_map.values().any(|am| am.agent_id() == agent_id));
+        assert!(pq.agents.lock().await.is_empty());
+    }
+
+    /// Registering an agent while the heartbeat monitor reads concurrently
+    /// must not deadlock (previously push and the readers took two locks in
+    /// opposite orders).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_push_and_reads_do_not_deadlock() {
+        let pq = AgentRegistry::new();
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let mut writer = pq.clone();
+            handles.push(tokio::spawn(async move {
+                for j in 0..2000 {
+                    writer
+                        .push(AgentMeta::new(format!("agent-{}", (i + j) % 8), j))
+                        .await;
+                }
+            }));
+            let reader = pq.clone();
+            handles.push(tokio::spawn(async move {
+                for j in 0..2000 {
+                    let id = format!("agent-{}", (i + j) % 8);
+                    let _ = reader.is_agent_timed_out(&id, 10, j).await;
+                    let _ = reader.update_timestamp(&id, j).await;
+                    let _ = reader.get_agent(&id).await;
+                }
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await
+        .expect("deadlocked");
     }
 }

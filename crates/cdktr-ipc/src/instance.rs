@@ -14,7 +14,7 @@ use crate::{
 use cdktr_core::{
     exceptions::GenericError,
     get_cdktr_setting,
-    utils::data_structures::{AgentPriorityQueue, AsyncQueue},
+    utils::data_structures::{AgentRegistry, AsyncQueue},
 };
 use cdktr_db::DBClient;
 use cdktr_events::start_scheduler;
@@ -140,7 +140,7 @@ async fn admin_refresh_loop(mut workflows: WorkflowStore) {
 
 /// Monitors agent heartbeats and marks workflows as CRASHED when agents timeout
 async fn agent_heartbeat_monitor(
-    mut live_agents: AgentPriorityQueue,
+    mut live_agents: AgentRegistry,
     agent_workflows: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<String, HashSet<String>>>,
     >,
