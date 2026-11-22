@@ -438,7 +438,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_push_with_timeout_bad() {
         let host = String::from("0.0.0.0");
-        let port = 9995;
+        let port = 10001;
         let endpoint = get_server_tcp_uri(&host, port);
         // push created before pull so won't connect properly to pull-bound port
         assert!(get_zmq_push(&endpoint).await.is_err())
