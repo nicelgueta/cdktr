@@ -12,9 +12,10 @@ use cdktr_ipc::log_manager::{client::LogsClient, model::LogMessage};
 use cdktr_workflow::Workflow;
 use chrono::Utc;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::task;
+use tokio::task::{self, JoinHandle};
 
 /// Effects handler that executes side effects based on actions
 pub struct Effects {
@@ -22,6 +23,8 @@ pub struct Effects {
     log_viewer_store: Option<LogViewerStore>,
     workflows_store: Option<WorkflowsStore>,
     connection: PrincipalConnection,
+    /// Handle to the currently running live log tail task (if any)
+    log_tail_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Effects {
@@ -33,6 +36,7 @@ impl Effects {
             log_viewer_store: None,
             workflows_store: None,
             connection: PrincipalConnection::new(&host, port),
+            log_tail_handle: Mutex::new(None),
         }
     }
 
@@ -143,19 +147,46 @@ impl Effects {
             Action::RefreshWorkflows => {
                 self.fetch_workflows();
             }
-            Action::OpenLogViewer(workflow_id) => {
-                self.start_log_tail(workflow_id.clone());
+            Action::OpenLogViewer(_) => {
+                // Viewer opens in query mode; make sure no stale tail is running
+                self.stop_log_tail();
+            }
+            Action::CloseLogViewer => {
+                self.stop_log_tail();
             }
             Action::ToggleLogMode => {
-                // When switching to query mode, automatically execute a query
-                self.query_logs();
+                // Store has already been reduced, so this reflects the new mode
+                let live_workflow_id = self.log_viewer_store.as_ref().and_then(|store| {
+                    let state = store.get_state();
+                    if state.is_live_mode {
+                        state.workflow_id
+                    } else {
+                        None
+                    }
+                });
+                match live_workflow_id {
+                    Some(workflow_id) => self.start_log_tail(workflow_id),
+                    None => {
+                        // Switched to query mode: stop tailing and run a query
+                        self.stop_log_tail();
+                        self.query_logs();
+                    }
+                }
             }
             Action::ExecuteLogQuery => {
                 self.query_logs();
             }
             Action::ToggleVerboseLogging => {
-                // When toggling verbose logging, re-execute the log query
-                self.query_logs();
+                // In query mode, re-execute the log query with the new verbosity.
+                // In live mode, the formatting of new lines is handled by the store.
+                let is_live = self
+                    .log_viewer_store
+                    .as_ref()
+                    .map(|store| store.get_state().is_live_mode)
+                    .unwrap_or(false);
+                if !is_live {
+                    self.query_logs();
+                }
             }
 
             // Future: handle other actions that require side effects
@@ -188,35 +219,50 @@ impl Effects {
         });
     }
 
-    /// Start tailing logs for a workflow
+    /// Start tailing logs for a workflow, replacing any existing tail
     fn start_log_tail(&self, workflow_id: String) {
+        self.stop_log_tail();
         let dispatcher = self.dispatcher.clone();
 
-        task::spawn(async move {
+        let handle = task::spawn(async move {
             log::info!("Starting log tail for workflow: {}", workflow_id);
 
             // Create a logs client and subscribe to the workflow
-            match LogsClient::new("tui".to_string(), &workflow_id).await {
-                Ok(mut client) => {
-                    let (tx, mut rx) = mpsc::channel::<LogMessage>(100);
-
-                    // Spawn listener task
-                    task::spawn(async move {
-                        if let Err(e) = client.listen(tx, None).await {
-                            log::error!("Log listener error: {:?}", e);
-                        }
-                    });
-
-                    // Forward logs to the dispatcher
-                    while let Some(log_msg) = rx.recv().await {
-                        dispatcher.dispatch(Action::LogReceived(log_msg));
-                    }
-                }
+            let mut client = match LogsClient::new("tui".to_string(), &workflow_id).await {
+                Ok(client) => client,
                 Err(e) => {
                     log::error!("Failed to create logs client: {:?}", e);
+                    return;
                 }
+            };
+            let (tx, mut rx) = mpsc::channel::<LogMessage>(100);
+
+            // Listen and forward within a single task so that aborting this
+            // task tears down the subscription as well
+            let forward = async {
+                while let Some(log_msg) = rx.recv().await {
+                    dispatcher.dispatch(Action::LogReceived(log_msg));
+                }
+            };
+            tokio::select! {
+                res = client.listen(tx, None) => {
+                    if let Err(e) = res {
+                        log::error!("Log listener error: {:?}", e);
+                    }
+                }
+                _ = forward => {}
             }
         });
+
+        *self.log_tail_handle.lock().unwrap() = Some(handle);
+    }
+
+    /// Stop the currently running log tail (if any)
+    fn stop_log_tail(&self) {
+        if let Some(handle) = self.log_tail_handle.lock().unwrap().take() {
+            log::info!("Stopping log tail");
+            handle.abort();
+        }
     }
 
     /// Query logs from the backend based on time range

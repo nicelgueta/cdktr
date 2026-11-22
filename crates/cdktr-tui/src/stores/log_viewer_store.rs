@@ -168,6 +168,8 @@ impl LogViewerStore {
                 } else {
                     state.focused_field = None;
                     state.cursor_position = 0;
+                    state.auto_scroll = true;
+                    state.is_loading = false;
                 }
             }
 
@@ -200,7 +202,12 @@ impl LogViewerStore {
                 if state.is_open && state.is_live_mode {
                     if let Some(wf_id) = &state.workflow_id {
                         if &log_msg.workflow_id == wf_id {
-                            state.logs.push(log_msg.format_full());
+                            let line = if state.verbose {
+                                log_msg.format_full()
+                            } else {
+                                log_msg.format()
+                            };
+                            state.logs.push(line);
                             // Auto-scroll to bottom only if auto_scroll is enabled
                             if state.auto_scroll {
                                 state.scroll_offset = 0;
