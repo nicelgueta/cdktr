@@ -116,6 +116,11 @@ if [[ ${#CHANGED_CRATES[@]} -gt 0 ]]; then
         crate_toml="$CRATES_DIR/$crate_name/Cargo.toml"
         if [[ -f "$crate_toml" ]]; then
             echo "  $crate_name:"
+            # Crates using the workspace version were already bumped above
+            if grep -qE '^version\.workspace = true' "$crate_toml"; then
+                echo -e "${GREEN}  inherits workspace version${NC}"
+                continue
+            fi
             bump_patch_version "$crate_toml"
         fi
     done
