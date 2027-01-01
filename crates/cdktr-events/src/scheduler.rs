@@ -7,7 +7,7 @@ use cdktr_core::zmq_helpers::PrincipalConnection;
 use cdktr_workflow::Workflow;
 use chrono::{DateTime, Utc};
 use cron::Schedule;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use std::collections::{BinaryHeap, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -118,11 +118,14 @@ impl EventListener for Scheduler {
                 Some(cron) => cron.clone(),
                 None => continue,
             };
-            let next_run = Self::next_run_from_cron(&cron, Ok(Utc::now()))?;
-            // invert the timestamp to make a min heap
-            state
-                .queue
-                .push((-next_run.timestamp_millis(), workflow_id));
+            match Self::next_run_from_cron(&cron, Ok(Utc::now())) {
+                // invert the timestamp to make a min heap
+                Ok(next_run) => state
+                    .queue
+                    .push((-next_run.timestamp_millis(), workflow_id)),
+                // e.g. a cron limited to a year that has passed
+                Err(e) => warn!("Workflow {workflow_id} will not be scheduled again: {e}"),
+            }
         }
     }
 
@@ -150,7 +153,7 @@ impl Scheduler {
             "Scheduler found {} workflows with active schedules",
             workflows_len
         );
-        let queue = Self::build_schedule_queue(&workflows)?;
+        let queue = Self::build_schedule_queue(&workflows);
         if queue.is_empty() {
             return Err(GenericError::NoDataException(
                 "No workflows have valid schedules. Scheduler cannot run".to_string(),
@@ -167,22 +170,22 @@ impl Scheduler {
         })
     }
 
-    /// Build the schedules using a min-heap so that we always are looking at the latest schedule
-    fn build_schedule_queue(
-        workflows: &HashMap<String, Workflow>,
-    ) -> Result<BinaryHeap<(i64, String)>, GenericError> {
+    /// Build the schedules using a min-heap so that we always are looking at the latest schedule.
+    /// Workflows whose schedule can't be worked out are logged and left out, so
+    /// that one bad definition doesn't stop the others from running.
+    fn build_schedule_queue(workflows: &HashMap<String, Workflow>) -> BinaryHeap<(i64, String)> {
         let mut heap = BinaryHeap::with_capacity(workflows.len());
         for (workflow_id, workflow) in workflows.iter() {
-            match workflow.cron() {
-                Some(cron) => {
-                    let next_run = Self::next_run_from_cron(cron, workflow.start_time_utc())?;
-                    // invert the timestamp to make a min heap
-                    heap.push((-next_run.timestamp_millis(), workflow_id.clone()));
-                }
-                None => continue,
+            let Some(cron) = workflow.cron() else {
+                continue;
             };
+            match Self::next_run_from_cron(cron, workflow.start_time_utc()) {
+                // invert the timestamp to make a min heap
+                Ok(next_run) => heap.push((-next_run.timestamp_millis(), workflow_id.clone())),
+                Err(e) => warn!("Not scheduling workflow {workflow_id}: {e}"),
+            }
         }
-        Ok(heap)
+        heap
     }
 
     fn next_run_from_cron(
@@ -201,9 +204,9 @@ impl Scheduler {
         let actual_start = if start_time > now { start_time } else { now };
         let next_run = match schedule.after(&actual_start).next() {
             Some(dt) => Ok(dt),
-            None => Err(GenericError::RuntimeError(
-                "Unable to determine next run schedule for workflow `{}`. Perhaps can only be in past?".to_string()
-            ))
+            None => Err(GenericError::RuntimeError(format!(
+                "Schedule {cron} has no future run times"
+            ))),
         }?;
         Ok(next_run)
     }
@@ -230,9 +233,7 @@ impl Scheduler {
         info!("Spawning scheduler workflow refresh loop");
         let scheduler_ptr = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = refresh_loop(scheduler_ptr).await {
-                error!("Scheduler efresh loop crashed: {}", e)
-            };
+            refresh_loop(scheduler_ptr).await;
         });
     }
 
@@ -240,28 +241,25 @@ impl Scheduler {
         &self.state.lock().await.workflows == incoming_workflows
     }
 
-    async fn update_schedule_priority_queue(
-        &mut self,
-        incoming_workflows: HashMap<String, Workflow>,
-    ) -> Result<(), GenericError> {
+    /// Replace the known workflows and their schedule, so that workflows deleted
+    /// from the principal are dropped here too. The schedule may end up empty;
+    /// the scheduler then idles until a later refresh brings in a schedule.
+    async fn replace_workflows(&self, incoming_workflows: HashMap<String, Workflow>) {
         debug!("Updating workflow scheduling priority queue");
-        let queue = Scheduler::build_schedule_queue(&incoming_workflows)?;
+        let queue = Scheduler::build_schedule_queue(&incoming_workflows);
         if queue.is_empty() {
-            return Err(GenericError::NoDataException(
-                "No workflows have valid schedules. Scheduler cannot run".to_string(),
-            ));
+            warn!("No workflows have valid schedules. Nothing will run until one is added");
         }
         let mut state = self.state.lock().await;
         state.queue = queue;
-        state.workflows.extend(incoming_workflows); // will override where key already exists
+        state.workflows = incoming_workflows;
         drop(state);
         self.queue_changed.notify_one();
         debug!("PQ rebuilt");
-        Ok(())
     }
 }
 
-async fn refresh_loop(mut scheduler: Scheduler) -> Result<(), GenericError> {
+async fn refresh_loop(scheduler: Scheduler) {
     let workflow_refresh_seconds =
         get_cdktr_setting!(CDKTR_WORKFLOW_DIR_REFRESH_FREQUENCY_S, usize) as u64;
     loop {
@@ -271,7 +269,7 @@ async fn refresh_loop(mut scheduler: Scheduler) -> Result<(), GenericError> {
             Ok(wfs) => {
                 if !scheduler.workflows_match(&wfs).await {
                     info!("Found workflows to refresh from principal");
-                    scheduler.update_schedule_priority_queue(wfs).await?;
+                    scheduler.replace_workflows(wfs).await;
                     info!("Successfully refreshed workflows from principal");
                 }
             }
@@ -351,6 +349,80 @@ tasks:
         }
     }
 
+    /// A cron with no runs left must not end scheduling for the other workflows.
+    #[tokio::test]
+    async fn test_scheduler_keeps_going_after_a_cron_runs_out() {
+        use chrono::{Datelike, Timelike};
+        let at = Utc::now() + chrono::Duration::seconds(2);
+        let once = format!(
+            "{} {} {} {} {} * {}",
+            at.second(),
+            at.minute(),
+            at.hour(),
+            at.day(),
+            at.month(),
+            at.year()
+        );
+        let start = Some("2025-01-01T00:00:00+00:00");
+        let workflows = HashMap::from([
+            ("once", get_workflow(Some(&once), start)),
+            ("often", get_workflow(Some("* * * * * *"), start)),
+        ]);
+        let store = serde_json::to_string(&workflows).unwrap();
+        let (conn, mut rx) = PrincipalConnection::in_process(8);
+        let (run_tx, mut runs) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some((msg, reply)) = rx.recv().await {
+                let resp = match PrincipalAPI::try_from(msg).unwrap() {
+                    PrincipalAPI::RunTask(id, _) => {
+                        let _ = run_tx.send(id).await;
+                        ClientResponseMessage::Success
+                    }
+                    _ => ClientResponseMessage::SuccessWithPayload(store.clone()),
+                };
+                let _ = reply.send(Ok(resp.into()));
+            }
+        });
+        let mut scheduler = Scheduler::new(conn).await.unwrap();
+        tokio::spawn(async move { scheduler.start_listening().await });
+        timeout(Duration::from_secs(10), async {
+            while runs.recv().await.expect("scheduler stopped") != "once" {}
+            // both may be due in the same second, so look past that one
+            for _ in 0..2 {
+                assert_eq!(runs.recv().await.expect("scheduler stopped"), "often");
+            }
+        })
+        .await
+        .expect("scheduler stopped after a cron ran out");
+    }
+
+    /// Workflows deleted from the principal are forgotten, including the last one.
+    #[tokio::test]
+    async fn test_refresh_removes_deleted_workflows() {
+        let wf = || get_workflow(Some("0 0 * * * *"), Some("2025-01-01T00:00:00+00:00"));
+        let both = HashMap::from([("keep".to_string(), wf()), ("gone".to_string(), wf())]);
+        let (connection, _rx) = PrincipalConnection::in_process(1);
+        let scheduler = Scheduler {
+            state: Arc::new(Mutex::new(SchedulerState {
+                queue: Scheduler::build_schedule_queue(&both),
+                workflows: both,
+                last_logged: None,
+            })),
+            connection,
+            queue_changed: Arc::new(Notify::new()),
+        };
+
+        let one = HashMap::from([("keep".to_string(), wf())]);
+        scheduler.replace_workflows(one.clone()).await;
+        // otherwise every later refresh would rebuild the queue again
+        assert!(scheduler.workflows_match(&one).await);
+        assert_eq!(scheduler.state.lock().await.queue.len(), 1);
+
+        scheduler.replace_workflows(HashMap::new()).await;
+        assert!(scheduler.workflows_match(&HashMap::new()).await);
+        assert!(scheduler.state.lock().await.queue.is_empty());
+    }
+
     #[tokio::test]
     async fn test_build_schedule_queue_with_valid_cron() {
         let mut workflows = HashMap::new();
@@ -359,7 +431,7 @@ tasks:
             "wf1".to_string(),
             get_workflow(Some("*/2 * * * * *"), Some(&start_time.to_rfc3339())),
         );
-        let queue = Scheduler::build_schedule_queue(&workflows).unwrap();
+        let queue = Scheduler::build_schedule_queue(&workflows);
         assert_eq!(queue.len(), 1);
     }
 
@@ -371,8 +443,16 @@ tasks:
             "wf1".to_string(),
             get_workflow(Some("invalid cron"), Some(&start_time.to_rfc3339())),
         );
-        let queue = Scheduler::build_schedule_queue(&workflows);
-        assert!(queue.is_err()); // error when no workflows to create a heap from
+        workflows.insert(
+            "wf2".to_string(),
+            get_workflow(Some("*/2 * * * * *"), Some(&start_time.to_rfc3339())),
+        );
+        // the bad workflow is left out and the good one is still scheduled
+        let ids: Vec<String> = Scheduler::build_schedule_queue(&workflows)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        assert_eq!(ids, vec!["wf2"]);
     }
 
     #[tokio::test]
@@ -381,7 +461,7 @@ tasks:
         let start_time = Utc::now();
         let wf = get_workflow(None, Some(&start_time.to_rfc3339()));
         workflows.insert("wf1".to_string(), wf);
-        let queue = Scheduler::build_schedule_queue(&workflows).unwrap();
+        let queue = Scheduler::build_schedule_queue(&workflows);
         assert_eq!(queue.len(), 0); // error when no workflows to create a heap from
     }
 
@@ -417,7 +497,7 @@ tasks:
         // This is a placeholder; in real code, use a mocking framework or dependency injection.
         // Here, just check the error handling logic directly.
         let workflows: HashMap<String, Workflow> = HashMap::new();
-        let queue = Scheduler::build_schedule_queue(&workflows).unwrap();
+        let queue = Scheduler::build_schedule_queue(&workflows);
         assert!(queue.is_empty());
     }
 
@@ -477,15 +557,14 @@ tasks:
             }
         });
         let mut scheduler = Scheduler::new(conn).await.unwrap();
-        let mut refresher = scheduler.clone();
+        let refresher = scheduler.clone();
         tokio::spawn(async move { scheduler.start_listening().await });
         sleep(Duration::from_millis(100)).await;
 
         let soon = get_workflow(Some("* * * * * *"), Some("2025-01-01T00:00:00+00:00"));
         refresher
-            .update_schedule_priority_queue(HashMap::from([("soon".to_string(), soon)]))
-            .await
-            .unwrap();
+            .replace_workflows(HashMap::from([("soon".to_string(), soon)]))
+            .await;
         // due within 1s; without the wake-up it would be MAX_SLEEP
         let id = timeout(Duration::from_secs(3), runs.recv())
             .await
@@ -505,7 +584,7 @@ tasks:
             "wf2".to_string(),
             get_workflow(Some("0 12 * * * *"), Some(&now.to_rfc3339())),
         );
-        let queue = Scheduler::build_schedule_queue(&workflows).unwrap();
+        let queue = Scheduler::build_schedule_queue(&workflows);
         assert_eq!(queue.len(), 2);
         // The heap should have the earliest run at the top (min-heap by inverted timestamp)
         let mut timestamps: Vec<i64> = queue.iter().map(|(ts, _)| -*ts).collect();

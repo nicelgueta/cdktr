@@ -12,7 +12,7 @@ cdktr config list
 | Environment Variable | Description | Default Value |
 |---------------------|-------------|---------------|
 | `CDKTR_LOG_LEVEL` | Default log level | `INFO` |
-| `CDKTR_AGENT_MAX_CONCURRENCY` | Maximum number of concurrent workflows an agent can handle | `5` |
+| `CDKTR_AGENT_MAX_CONCURRENCY` | Maximum number of concurrent workflows an agent can handle, and of tasks each workflow can run in parallel | `5` |
 | `CDKTR_RETRY_ATTEMPTS` | Number of times to re-attempt a ZMQ request | `20` |
 | `CDKTR_DEFAULT_ZMQ_TIMEOUT_MS` | Default timeout for a ZMQ request (milliseconds) | `3000` |
 | `CDKTR_PRINCIPAL_HOST` | Hostname of the principal instance | `0.0.0.0` |

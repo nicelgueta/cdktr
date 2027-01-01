@@ -37,6 +37,23 @@ impl PrincipalClient {
         }
     }
 
+    /// A client whose requests are delivered to the returned receiver.
+    #[cfg(test)]
+    pub(crate) fn in_process(
+        instance_id: String,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::Receiver<cdktr_core::zmq_helpers::ConnectionRequest>,
+    ) {
+        let (connection, requests) = PrincipalConnection::in_process(8);
+        let client = Self {
+            instance_id,
+            heartbeat_connection: connection.clone(),
+            connection,
+        };
+        (client, requests)
+    }
+
     /// Send a ZMQ message through the persistent DEALER connection with retry on timeout.
     async fn request_with_retry(&self, msg: ZmqMessage) -> Result<ZmqMessage, GenericError> {
         let max_attempts = get_cdktr_setting!(CDKTR_RETRY_ATTEMPTS, usize);

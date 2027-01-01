@@ -33,7 +33,7 @@ The scheduler then enters its event loop:
 4. Calculates when that workflow should run next and re-adds it to the priority queue
 5. Repeats indefinitely
 
-The scheduler runs a background refresh loop that queries the principal every 60 seconds for workflow definitions. If new workflows appear or existing ones change, the scheduler updates its internal priority queue accordingly. This means you can deploy new scheduled workflows without restarting the principal—they'll be picked up automatically within a minute.
+The scheduler runs a background refresh loop that queries the principal every 60 seconds for workflow definitions. If workflows are added, changed or deleted, the scheduler updates its internal priority queue accordingly. This means you can deploy new scheduled workflows without restarting the principal—they'll be picked up automatically within a minute.
 
 ### Graceful Degradation
 

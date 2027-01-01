@@ -105,7 +105,11 @@ pub async fn start_principal(
         m_joined.spawn(async move {
             // give the rest of the app 2 seconds to start up before activating schedules
             sleep(Duration::from_millis(2_000)).await;
-            start_scheduler(local_connection).await
+            let res = start_scheduler(local_connection).await;
+            if let Err(e) = &res {
+                warn!("Scheduler is not running: {e}");
+            }
+            res
         });
     }
 
