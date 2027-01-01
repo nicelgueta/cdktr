@@ -26,7 +26,7 @@ cdktr-ipc = { path = "crates/cdktr-ipc" }
 cdktr-api = { path = "crates/cdktr-api" }
 cdktr-db = { path = "crates/cdktr-db" }
 cdktr-events = { path = "crates/cdktr-events" }
-arrow = "56.1.0"
+arrow = "58.4.1"
 async-trait = "0.1.80"
 chrono = "0.4.38"
 cron = "0.12.1"
@@ -42,4 +42,5 @@ serde_norway = "0.9.42"
 topological-sort = "0.2.2"
 regex = "1.11.1"
 humantime = "2.2.0"
-duckdb = {version = "1.3.2", features = ["bundled", "appender-arrow"] }
+# Stay on the DuckDB 1.x engine: duckdb-rs 1.20000+ bundles DuckDB 2.x
+duckdb = { version = ">=1.10506.1, <1.20000", features = ["bundled", "appender-arrow"] }
