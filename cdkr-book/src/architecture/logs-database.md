@@ -48,7 +48,7 @@ DuckDB is just great! Given your cdktr DB is just a single file, you can even op
 
 ### The Log Persistence Pipeline
 
-The principal runs a dedicated log persister service, which the log manager feeds directly through an in-process channel. The persister batches logs for efficient database insertion. Rather than writing each log individually, the persister accumulates messages in memory and flushes them to the database every 30 seconds, or as soon as 10,000 are waiting.
+The principal runs a dedicated log persister service, which the log manager feeds directly through an in-process channel. The persister batches logs for efficient database insertion. Rather than writing each log individually, the persister accumulates messages in memory and flushes them to the database every second, or as soon as 1,000 are waiting.
 
 This batching strategy significantly improves write performance. Database insertions are one of the more expensive operations, and batching reduces the overhead by consolidating many individual writes into a single efficient bulk operation.
 

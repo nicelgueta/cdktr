@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use cdktr_core::exceptions::GenericError;
 use cdktr_db::DBClient;
@@ -48,9 +50,10 @@ impl PrincipalServer {
 
 #[async_trait]
 impl Server<PrincipalAPI> for PrincipalServer {
-    /// Everything except log and history queries is answered from memory
-    /// (status records are handed to the status writer), so the server loop is
-    /// never blocked on the database.
+    /// Everything except log queries is answered from memory (status records are
+    /// handed to the status writer), so the server loop is never blocked on the
+    /// database. A request for work that finds the queue empty is held open off
+    /// the loop until there is some.
     async fn dispatch(&mut self, cli_msg: PrincipalAPI) -> Dispatch {
         let state = &self.state;
         let (response, code) = match cli_msg {
@@ -95,9 +98,18 @@ impl Server<PrincipalAPI> for PrincipalServer {
                 )
                 .await
             }
-            PrincipalAPI::FetchWorkflow(agent_id) => {
+            PrincipalAPI::FetchWorkflow(agent_id, wait_ms) => {
                 helpers::touch_agent(&state.live_agents, &agent_id).await;
-                helpers::handle_fetch_task(state, agent_id).await
+                match wait_ms {
+                    Some(ms) if state.task_queue.is_empty().await => {
+                        return Dispatch::Deferred(Box::pin(helpers::handle_fetch_task_wait(
+                            state.clone(),
+                            agent_id,
+                            Duration::from_millis(ms),
+                        )));
+                    }
+                    _ => helpers::handle_fetch_task(state, agent_id).await,
+                }
             }
             PrincipalAPI::QueryLogs(end_ts, start_ts, wf_id, wf_ins_id, verbose, page) => {
                 return Dispatch::Deferred(Box::pin(helpers::handle_query_logs(
@@ -111,9 +123,7 @@ impl Server<PrincipalAPI> for PrincipalServer {
                 )));
             }
             PrincipalAPI::GetRecentWorkflowStatuses => {
-                return Dispatch::Deferred(Box::pin(helpers::handle_get_recent_workflow_statuses(
-                    state.db_client.clone(),
-                )));
+                helpers::handle_get_recent_workflow_statuses(state)
             }
             PrincipalAPI::GetRegisteredAgents => {
                 helpers::handle_get_registered_agents(state.live_agents.clone()).await
@@ -126,7 +136,7 @@ impl Server<PrincipalAPI> for PrincipalServer {
 
 #[cfg(test)]
 mod tests {
-    use std::{thread::sleep, time::Duration};
+    use std::thread::sleep;
 
     use cdktr_core::zmq_helpers::format_zmq_msg_str;
     use zeromq::ZmqMessage;

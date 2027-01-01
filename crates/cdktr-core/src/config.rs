@@ -36,10 +36,6 @@ pub static CDKTR_WORKFLOW_DIR: &'static str = "workflows";
 /// having to bounce any services
 pub static CDKTR_WORKFLOW_DIR_REFRESH_FREQUENCY_S: usize = 60;
 
-/// Interval at which the Scheduler should check whether
-/// a workflow is ready to start
-pub static CDKTR_SCHEDULER_START_POLL_FREQUENCY_MS: usize = 500;
-
 /// Task queue persistence interval. Used in case of failure of the principal
 /// so it can pick up where it left off. Stored in APP DATA directory.
 pub static CDKTR_Q_PERSISTENCE_INTERVAL_MS: usize = 1000;

@@ -12,16 +12,21 @@ use std::collections::{BinaryHeap, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
-use tokio::time::sleep;
+use tokio::sync::{Mutex, Notify};
+use tokio::time::{sleep, timeout};
 
 use crate::traits::EventListener;
+
+/// Longest the scheduler sleeps before checking the clock again. Sleeps are
+/// measured on the monotonic clock, so this bounds how late a run can be after
+/// the system clock is changed or the machine is suspended.
+const MAX_SLEEP: Duration = Duration::from_secs(10);
 
 /// Main scheduling component. This component has an internal task queue for tasks
 /// that are to be scheduled within the next poll interval.
 /// There are two main loops that this component runs.
-/// The first is to check the time of the first item in the queue and wait.
-/// Once time, the scheduler dequeues the task and sends it to the taskmanager.
+/// The first sleeps until the first item in the queue is due, or until the second
+/// loop changes the queue. Once time, the scheduler dequeues the task and sends it to the taskmanager.
 /// The second loop runs on a separate thread (because currently cannot find a way
 /// to read diesel async) to poll the DB for schedules and when it finds flows that
 /// are supposed to start within the next poll interval it queues them in order of
@@ -46,6 +51,16 @@ impl SchedulerState {
         }
     }
 
+    /// How long until the head of the queue is due, up to `MAX_SLEEP`.
+    fn time_to_next(&self, now_millis: i64) -> Duration {
+        match self.queue.peek() {
+            Some((neg_ts, _)) => {
+                Duration::from_millis((-*neg_ts - now_millis).max(0) as u64).min(MAX_SLEEP)
+            }
+            None => MAX_SLEEP,
+        }
+    }
+
     fn log_next_once(&mut self) {
         if let Some(top) = self.queue.peek() {
             if self.last_logged.as_ref() != Some(top) {
@@ -66,25 +81,25 @@ impl SchedulerState {
 pub struct Scheduler {
     state: Arc<Mutex<SchedulerState>>,
     connection: PrincipalConnection,
+    /// wakes the run loop when a refresh has replaced the queue
+    queue_changed: Arc<Notify>,
 }
 
 #[async_trait]
 impl EventListener for Scheduler {
     async fn start_listening(&mut self) -> Result<(), GenericError> {
-        let poll_duration = Duration::from_millis(get_cdktr_setting!(
-            CDKTR_SCHEDULER_START_POLL_FREQUENCY_MS,
-            usize
-        ) as u64);
         loop {
             let workflow_id = loop {
-                {
+                let sleep_for = {
                     let mut state = self.state.lock().await;
-                    if let Some(id) = state.pop_if_due(Utc::now().timestamp_millis()) {
+                    let now = Utc::now().timestamp_millis();
+                    if let Some(id) = state.pop_if_due(now) {
                         break id;
                     }
                     state.log_next_once();
-                } // release the lock before sleeping
-                sleep(poll_duration).await;
+                    state.time_to_next(now)
+                }; // release the lock before sleeping
+                let _ = timeout(sleep_for, self.queue_changed.notified()).await;
             };
             info!("Staging scheduled task: {}", &workflow_id);
             // one failed run (e.g. the task queue is full) must not end all
@@ -148,6 +163,7 @@ impl Scheduler {
                 last_logged: None,
             })),
             connection,
+            queue_changed: Arc::new(Notify::new()),
         })
     }
 
@@ -238,6 +254,8 @@ impl Scheduler {
         let mut state = self.state.lock().await;
         state.queue = queue;
         state.workflows.extend(incoming_workflows); // will override where key already exists
+        drop(state);
+        self.queue_changed.notify_one();
         debug!("PQ rebuilt");
         Ok(())
     }
@@ -418,6 +436,61 @@ tasks:
         assert_eq!(state.pop_if_due(1500), None);
         assert_eq!(state.pop_if_due(5000), Some("later".to_string()));
         assert_eq!(state.pop_if_due(5000), None);
+    }
+
+    #[test]
+    fn test_time_to_next() {
+        let mut state = SchedulerState {
+            workflows: HashMap::new(),
+            queue: BinaryHeap::new(),
+            last_logged: None,
+        };
+        assert_eq!(state.time_to_next(0), MAX_SLEEP);
+        state.queue.push((-i64::MAX, "far".to_string()));
+        assert_eq!(state.time_to_next(0), MAX_SLEEP);
+        state.queue.push((-1000, "soon".to_string()));
+        assert_eq!(state.time_to_next(400), Duration::from_millis(600));
+        assert_eq!(state.time_to_next(2000), Duration::ZERO);
+    }
+
+    /// A refresh that brings in an earlier run wakes the sleeping run loop.
+    #[tokio::test]
+    async fn test_refresh_wakes_scheduler() {
+        // not due for decades, so the run loop sleeps
+        let far = HashMap::from([(
+            "far".to_string(),
+            get_workflow(Some("0 0 0 1 1 *"), Some("2090-06-01T00:00:00+00:00")),
+        )]);
+        let store = serde_json::to_string(&far).unwrap();
+        let (conn, mut rx) = PrincipalConnection::in_process(8);
+        let (run_tx, mut runs) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some((msg, reply)) = rx.recv().await {
+                let resp = match PrincipalAPI::try_from(msg).unwrap() {
+                    PrincipalAPI::RunTask(id, _) => {
+                        let _ = run_tx.send(id).await;
+                        ClientResponseMessage::Success
+                    }
+                    _ => ClientResponseMessage::SuccessWithPayload(store.clone()),
+                };
+                let _ = reply.send(Ok(resp.into()));
+            }
+        });
+        let mut scheduler = Scheduler::new(conn).await.unwrap();
+        let mut refresher = scheduler.clone();
+        tokio::spawn(async move { scheduler.start_listening().await });
+        sleep(Duration::from_millis(100)).await;
+
+        let soon = get_workflow(Some("* * * * * *"), Some("2025-01-01T00:00:00+00:00"));
+        refresher
+            .update_schedule_priority_queue(HashMap::from([("soon".to_string(), soon)]))
+            .await
+            .unwrap();
+        // due within 1s; without the wake-up it would be MAX_SLEEP
+        let id = timeout(Duration::from_secs(3), runs.recv())
+            .await
+            .expect("scheduler was not woken by the refresh");
+        assert_eq!(id.as_deref(), Some("soon"));
     }
 
     #[tokio::test]

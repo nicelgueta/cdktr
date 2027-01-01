@@ -88,7 +88,8 @@ mod tests {
     use cdktr_workflow::WorkflowStore;
 
     use crate::server::principal::helpers::{
-        handle_agent_workflow_status_update, handle_fetch_task, handle_run_task,
+        handle_agent_workflow_status_update, handle_fetch_task, handle_fetch_task_wait,
+        handle_run_task,
     };
 
     /// A state whose workflow store holds one workflow, `requeue_me`.
@@ -206,6 +207,38 @@ mod tests {
         let later = Instant::now() + state.lease_timeout + Duration::from_millis(1);
         assert_eq!(requeue_expired_leases(&state, later).await, 1);
         assert_eq!(state.task_queue.size().await, 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A held request is answered as soon as a workflow is queued, and the
+    /// workflow is leased like any other.
+    #[tokio::test]
+    async fn test_long_poll_fetch() {
+        let (state, dir) = state_with_workflow().await;
+        let key = only_workflow_key(&state).await;
+        let held = tokio::spawn(handle_fetch_task_wait(
+            state.clone(),
+            "agent".to_string(),
+            Duration::from_secs(10),
+        ));
+        sleep(Duration::from_millis(50)).await;
+        assert!(!held.is_finished());
+        let queued_at = Instant::now();
+        handle_run_task(&state, &key, None).await;
+        let resp = held.await.unwrap();
+        assert!(queued_at.elapsed() < Duration::from_millis(300));
+        assert!(matches!(resp, ClientResponseMessage::SuccessWithPayload(_)));
+        assert_eq!(state.leases.lock().unwrap().len(), 1);
+        assert_eq!(state.task_queue.size().await, 0);
+
+        // nothing queued: an empty reply once the wait is over
+        let resp = handle_fetch_task_wait(
+            state.clone(),
+            "agent".to_string(),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(resp, ClientResponseMessage::Success);
         std::fs::remove_dir_all(dir).ok();
     }
 

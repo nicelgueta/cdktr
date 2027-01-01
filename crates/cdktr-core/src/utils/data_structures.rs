@@ -6,44 +6,53 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::{
-    sync::Mutex,
-    time::{Duration, sleep},
-};
+use tokio::sync::{Mutex, Notify};
 
 /// A simple queue that can be accessed across threads. The queue
 /// holds an internal Arc<Mutex<T>> to abstract the verbose handling
 /// of the mutex away from the consumer
+///
+/// The mutex is a std one and is never held across an await.
 #[derive(Clone, Debug)]
 pub struct AsyncQueue<T> {
-    inner: Arc<Mutex<VecDeque<T>>>,
+    inner: Arc<std::sync::Mutex<VecDeque<T>>>,
+    /// signalled once per item added, to wake callers of `get_wait`
+    item_added: Arc<Notify>,
 }
 impl<T> AsyncQueue<T> {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(VecDeque::new())),
+            inner: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            item_added: Arc::new(Notify::new()),
         }
     }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<T>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Gets the next item from the queue.
     pub async fn get(&mut self) -> Option<T> {
-        let mut queue = self.inner.lock().await;
-        queue.pop_front()
+        self.lock().pop_front()
     }
 
     /// Puts an item on the queue
     pub async fn put(&mut self, item: T) {
-        let mut queue = self.inner.lock().await;
-        queue.push_back(item);
+        self.lock().push_back(item);
+        self.item_added.notify_one();
     }
 
     /// Puts an item on the queue unless it already holds `max_len` items, in
     /// which case the item is handed back.
     pub async fn try_put(&mut self, item: T, max_len: usize) -> Result<(), T> {
-        let mut queue = self.inner.lock().await;
-        if queue.len() >= max_len {
-            return Err(item);
+        {
+            let mut queue = self.lock();
+            if queue.len() >= max_len {
+                return Err(item);
+            }
+            queue.push_back(item);
         }
-        queue.push_back(item);
+        self.item_added.notify_one();
         Ok(())
     }
 
@@ -52,43 +61,40 @@ impl<T> AsyncQueue<T> {
     where
         I: IntoIterator<Item = T>,
     {
-        let mut queue = self.inner.lock().await;
         for item in items {
-            queue.push_back(item);
+            self.lock().push_back(item);
+            self.item_added.notify_one();
         }
     }
 
     // Puts an item at the front of the queue
     pub async fn put_front(&mut self, item: T) {
-        let mut queue = self.inner.lock().await;
-        queue.push_front(item);
+        self.lock().push_front(item);
+        self.item_added.notify_one();
     }
 
     /// Checks whether the queue ois empty
     pub async fn is_empty(&self) -> bool {
-        self.inner.lock().await.is_empty()
+        self.lock().is_empty()
     }
 
     pub async fn size(&self) -> usize {
-        self.inner.lock().await.len()
+        self.lock().len()
     }
 
-    /// Similar to .get() but intead of returning an Option<T> it repeatedly polls
-    /// the inner VecDeque until an item T is available
-    /// TODO: loop currently set to 500 millis. this dependency needs to be inverted
+    /// Like `get`, but waits until an item is available. Any number of callers
+    /// can wait at once. Cancel safe: if the returned future is dropped before
+    /// completing, no item is lost and another waiter is woken in its place.
     pub async fn get_wait(&mut self) -> T {
         loop {
-            let item_res = {
-                // scoped to release the lock before waiting
-                let mut queue = self.inner.lock().await;
-                queue.pop_front()
-            };
-            if let Some(t) = item_res {
-                return t;
-            } else {
-                sleep(Duration::from_millis(500)).await;
-                continue;
+            let mut added = std::pin::pin!(self.item_added.notified());
+            // register before checking the queue, so an item added between the
+            // check and the await still wakes this caller
+            added.as_mut().enable();
+            if let Some(item) = self.lock().pop_front() {
+                return item;
             }
+            added.await;
         }
     }
 
@@ -96,12 +102,7 @@ impl<T> AsyncQueue<T> {
     /// trying to acquire a snapshot of the queue while other processes are writing to it
     /// which would occur if retrieving one-by-one
     pub async fn dump(&mut self) -> Vec<T> {
-        let mut queue = self.inner.lock().await;
-        let mut dumped = Vec::new();
-        while queue.len() > 0 {
-            dumped.push((*queue).pop_front().unwrap());
-        }
-        dumped
+        self.lock().drain(..).collect()
     }
 }
 
@@ -283,6 +284,47 @@ mod tests {
         assert_eq!(item.unwrap(), 1);
 
         assert!(queue.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn test_async_queue_get_wait_wakes_promptly() {
+        let mut queue: AsyncQueue<i32> = AsyncQueue::new();
+        let mut waiting = queue.clone();
+        let waiter = tokio::spawn(async move {
+            waiting.get_wait().await;
+            std::time::Instant::now()
+        });
+        sleep(Duration::from_millis(50)).await;
+        let put_at = std::time::Instant::now();
+        queue.put(1).await;
+        let woken_at = waiter.await.unwrap();
+        assert!(woken_at - put_at < Duration::from_millis(200));
+    }
+
+    /// Every item reaches exactly one waiter, even when other waiters give up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_async_queue_concurrent_waiters() {
+        const N: usize = 2000;
+        let queue: AsyncQueue<usize> = AsyncQueue::new();
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..N {
+            let mut q = queue.clone();
+            waiters.spawn(async move { q.get_wait().await });
+            let mut q = queue.clone();
+            tokio::spawn(async move {
+                if let Ok(item) = timeout(Duration::from_millis(1), q.get_wait()).await {
+                    q.put(item).await;
+                }
+            });
+        }
+        for i in 0..N {
+            queue.clone().put(i).await;
+        }
+        let mut got = timeout(Duration::from_secs(10), waiters.join_all())
+            .await
+            .expect("a waiter was never woken");
+        got.sort();
+        assert_eq!(got, (0..N).collect::<Vec<_>>());
     }
 
     #[tokio::test]

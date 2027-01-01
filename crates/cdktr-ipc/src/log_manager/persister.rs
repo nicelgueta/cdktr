@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use crate::log_manager::model::LogMessage;
 use cdktr_db::DBClient;
-use log::{info, warn};
+use log::{debug, warn};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
-// write logs to the database every 30 seconds
-static CACHE_PERSISTENCE_INTERVAL_MS: u64 = 30_000;
+// how long a log message waits at most before being written to the database
+static CACHE_PERSISTENCE_INTERVAL_MS: u64 = 1_000;
 
 /// Limits on the persister's in-memory buffer
 struct BufferLimits {
@@ -17,7 +17,7 @@ struct BufferLimits {
     max: usize,
 }
 const BUFFER_LIMITS: BufferLimits = BufferLimits {
-    flush_at: 10_000,
+    flush_at: 1_000,
     max: 100_000,
 };
 
@@ -54,20 +54,20 @@ async fn persistence_loop(
     let mut last_write_ok = true;
     loop {
         tokio::select! {
-            msg = logs_rx.recv() => match msg {
-                Some(msg) => {
-                    buffer.push(msg);
+            // take everything that is waiting, so that batches grow under load
+            received = logs_rx.recv_many(&mut buffer, PERSIST_CHANNEL_CAPACITY) => match received {
+                1.. => {
                     if last_write_ok && buffer.len() >= limits.flush_at {
                         last_write_ok = flush(&db_client, &mut buffer).await;
                     }
                     if buffer.len() > limits.max {
-                        // drop a chunk at a time so this stays cheap per message
-                        let n = (limits.max / 10).max(1);
+                        // drop some extra so this doesn't happen on every message
+                        let n = buffer.len() - limits.max + limits.max / 10;
                         buffer.drain(..n);
                         warn!("Log database writes keep failing - dropped the {n} oldest log messages");
                     }
                 }
-                None => {
+                0 => {
                     flush(&db_client, &mut buffer).await;
                     break;
                 }
@@ -96,7 +96,7 @@ pub async fn persist_cache(
     db_client: &DBClient,
     logs_to_persist: Vec<LogMessage>,
 ) -> Result<(), Vec<LogMessage>> {
-    info!("Saving {} logs to db", logs_to_persist.len());
+    debug!("Saving {} logs to db", logs_to_persist.len());
     db_client.batch_load("logstore", logs_to_persist).await
 }
 

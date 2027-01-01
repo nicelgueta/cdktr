@@ -21,7 +21,6 @@ cdktr config list
 | `CDKTR_LOGS_PUBLISHING_PORT` | Publishing port for the principal log manager | `5563` |
 | `CDKTR_WORKFLOW_DIR` | Default workflow directory | `workflows` |
 | `CDKTR_WORKFLOW_DIR_REFRESH_FREQUENCY_S` | Interval to refresh the workflow directory (seconds) | `60` |
-| `CDKTR_SCHEDULER_START_POLL_FREQUENCY_MS` | Interval at which the scheduler checks if a workflow is ready to start (milliseconds) | `500` |
 | `CDKTR_Q_PERSISTENCE_INTERVAL_MS` | Task queue persistence interval for principal recovery (milliseconds) | `1000` |
 | `CDKTR_APP_DATA_DIRECTORY` | App data directory for cdktr instances | `$HOME/.cdktr` |
 | `CDKTR_DB_PATH` | Path to the main database for the principal instance | `$HOME/.cdktr/app.db` |

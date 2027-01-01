@@ -6,7 +6,7 @@ Agents are the workhorses of the cdktr system. While the principal coordinates a
 
 At its core, an agent performs three primary functions:
 
-1. **Work Acquisition**: Agents continuously poll the principal for available workflows using the `FetchWorkflow` API. When a workflow is available in the principal's task queue, an agent receives it and begins execution. This pull-based model ensures that agents only take on work when they have capacity to handle it.
+1. **Work Acquisition**: Agents request workflows from the principal using the `FetchWorkflow` API. If none is queued, the principal holds the request open briefly (long polling), so a new workflow reaches a waiting agent without delay. When a workflow is available in the principal's task queue, an agent receives it and begins execution. This pull-based model ensures that agents only take on work when they have capacity to handle it.
 
 2. **Workflow Execution**: Once assigned a workflow, the agent executes its tasks according to their dependency graph. The agent manages all aspects of task execution including launching executors, collecting output streams (stdout and stderr), and enforcing concurrency limits.
 

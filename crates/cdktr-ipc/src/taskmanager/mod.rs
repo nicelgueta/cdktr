@@ -18,8 +18,6 @@ use crate::client::PrincipalClient;
 use crate::log_manager::publisher::{LogShipper, LogsPublisher};
 mod task_tracker;
 
-const WAIT_TASK_SLEEP_INTERVAL_MS: Duration = Duration::from_millis(500);
-
 #[derive(Debug)]
 pub struct TaskExecutionHandle {
     #[allow(dead_code)]
@@ -179,17 +177,14 @@ impl TaskManager {
                 .await
                 .expect("workflow slot semaphore is never closed");
             let log_shipper = self.log_shipper.clone();
-            let workflow: cdktr_workflow::Workflow = match self
-                .principal_client
-                .wait_next_workflow(WAIT_TASK_SLEEP_INTERVAL_MS)
-                .await
-            {
-                Ok(workflow) => workflow,
-                Err(e) => {
-                    error!("{}", e.to_string());
-                    return Err(e);
-                }
-            };
+            let workflow: cdktr_workflow::Workflow =
+                match self.principal_client.wait_next_workflow().await {
+                    Ok(workflow) => workflow,
+                    Err(e) => {
+                        error!("{}", e.to_string());
+                        return Err(e);
+                    }
+                };
 
             let client = self.principal_client.clone();
             let agent_id = self.instance_id.clone();
@@ -261,8 +256,8 @@ impl TaskManager {
                     let task_id = if let Some(task_id) = task_tracker.get_next_task() {
                         task_id
                     } else {
-                        debug!("All tasks busy - sleeping");
-                        sleep(WAIT_TASK_SLEEP_INTERVAL_MS).await;
+                        debug!("All tasks busy - waiting for one to finish");
+                        task_tracker.task_finished().await;
                         continue;
                     };
                     let task = (&workflow).get_task(&task_id).expect(

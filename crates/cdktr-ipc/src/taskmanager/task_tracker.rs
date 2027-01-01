@@ -6,6 +6,7 @@ use std::{
 use cdktr_core::exceptions::GenericError;
 use cdktr_workflow::{WorkFlowDAG, Workflow};
 use std::sync::Mutex;
+use tokio::sync::Notify;
 
 pub trait TaskTracker
 where
@@ -157,11 +158,22 @@ impl TaskTracker for BaseTaskTracker {
 #[derive(Clone)]
 pub struct ThreadSafeTaskTracker {
     tt: Arc<Mutex<BaseTaskTracker>>,
+    finished: Arc<Notify>,
+}
+impl ThreadSafeTaskTracker {
+    /// Wait until a task has been marked as succeeded or failed since the last
+    /// call. Returns immediately if that already happened, so checking
+    /// `get_next_task` and then calling this can't miss a completion. Only one
+    /// caller may wait at a time. May return when nothing new is ready.
+    pub async fn task_finished(&self) {
+        self.finished.notified().await
+    }
 }
 impl TaskTracker for ThreadSafeTaskTracker {
     fn from_workflow(workflow: &Workflow) -> Result<Self, GenericError> {
         Ok(Self {
             tt: Arc::new(Mutex::new(BaseTaskTracker::from_workflow(workflow)?)),
+            finished: Arc::new(Notify::new()),
         })
     }
 
@@ -170,11 +182,15 @@ impl TaskTracker for ThreadSafeTaskTracker {
     }
 
     fn mark_success(&mut self, task_id: &str) -> Result<(), GenericError> {
-        (*self.tt.lock().unwrap()).mark_success(task_id)
+        let res = self.tt.lock().unwrap().mark_success(task_id);
+        self.finished.notify_one();
+        res
     }
 
     fn mark_failed(&mut self, task_id: &str) -> Result<(), GenericError> {
-        (*self.tt.lock().unwrap()).mark_failed(task_id)
+        let res = self.tt.lock().unwrap().mark_failed(task_id);
+        self.finished.notify_one();
+        res
     }
 
     fn is_finished(&self) -> bool {
@@ -191,7 +207,10 @@ mod tests {
     use super::*;
 
     fn wf(tasks_yaml: &str) -> Workflow {
-        let yaml = format!("name: Test Flow\nstart_time: 2025-01-01T00:00:00Z\ntasks:\n{}", tasks_yaml);
+        let yaml = format!(
+            "name: Test Flow\nstart_time: 2025-01-01T00:00:00Z\ntasks:\n{}",
+            tasks_yaml
+        );
         Workflow::new("test/flow.yml".to_string(), &yaml).unwrap()
     }
 
@@ -300,9 +319,43 @@ mod tests {
         assert!(BaseTaskTracker::from_workflow(&w).is_err());
     }
 
+    /// A completion wakes the waiting workflow loop, whether it lands before or
+    /// during the wait.
+    #[tokio::test]
+    async fn test_task_finished_wakes_waiter() {
+        use std::time::Duration;
+        let w = wf(&[task("a", &[]), task("b", &["a"]), task("c", &["b"])].concat());
+        let mut tt = ThreadSafeTaskTracker::from_workflow(&w).unwrap();
+        let limit = Duration::from_millis(200);
+
+        // before
+        assert_eq!(tt.get_next_task().as_deref(), Some("a"));
+        assert_eq!(tt.get_next_task(), None);
+        tt.mark_success("a").unwrap();
+        tokio::time::timeout(limit, tt.task_finished())
+            .await
+            .expect("missed a completion that happened before the wait");
+        assert_eq!(tt.get_next_task().as_deref(), Some("b"));
+
+        // during, and a failure also wakes it
+        let mut other = tt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            other.mark_failed("b").unwrap();
+        });
+        tokio::time::timeout(limit, tt.task_finished())
+            .await
+            .expect("not woken by a completion");
+        assert!(tt.is_finished());
+    }
+
     #[test]
     fn test_no_tasks_is_finished() {
-        let w = Workflow::new("test/empty.yml".to_string(), "name: Empty\nstart_time: 2025-01-01T00:00:00Z\ntasks: {}\n").unwrap();
+        let w = Workflow::new(
+            "test/empty.yml".to_string(),
+            "name: Empty\nstart_time: 2025-01-01T00:00:00Z\ntasks: {}\n",
+        )
+        .unwrap();
         let tt = BaseTaskTracker::from_workflow(&w).unwrap();
         assert!(tt.is_finished());
     }

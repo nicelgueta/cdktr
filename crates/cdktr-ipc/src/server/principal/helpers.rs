@@ -1,24 +1,27 @@
 use std::collections::HashMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use cdktr_api::models::{
     AgentInfo, ClientResponseMessage, LogPage, LogPageRequest, TaskStatusUpdate,
     WorkflowStatusUpdate,
 };
 use cdktr_core::{
-    exceptions::GenericError, get_cdktr_setting, models::AgentMeta, models::RunStatus,
-    utils::data_structures::AgentRegistry,
+    get_cdktr_setting, models::AgentMeta, models::RunStatus, utils::data_structures::AgentRegistry,
 };
 use cdktr_db::DBClient;
-use cdktr_workflow::WorkflowStore;
+use cdktr_workflow::{Workflow, WorkflowStore};
 use chrono::Utc;
 /// API module to provide all of the principal message handling
 /// utilities
 ///
 use log::{debug, info, trace, warn};
+use tokio::time::timeout;
 
-use super::state::{PrincipalState, StatusRecord};
+use super::state::PrincipalState;
 use crate::log_manager::{LogCursor, read_logs};
+
+/// Longest a request for work is held open, whatever the client asks for
+const MAX_FETCH_WAIT: Duration = Duration::from_secs(30);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -61,7 +64,7 @@ pub async fn handle_agent_task_status_update(
         status.to_string(),
         now_ms(),
     );
-    match state.status_writer.write(StatusRecord::Task(item)).await {
+    match state.record_task_status(item).await {
         Ok(()) => (ClientResponseMessage::Success, 0),
         Err(e) => (
             ClientResponseMessage::ServerError(format!("Failed to update task status: {e}")),
@@ -126,11 +129,7 @@ pub async fn handle_agent_workflow_status_update(
         status.to_string(),
         now_ms(),
     );
-    match state
-        .status_writer
-        .write(StatusRecord::Workflow(item))
-        .await
-    {
+    match state.record_workflow_status(item).await {
         Ok(()) => (ClientResponseMessage::Success, 0),
         Err(e) => (
             ClientResponseMessage::ServerError(format!("Failed to update workflow status: {e}")),
@@ -139,60 +138,19 @@ pub async fn handle_agent_workflow_status_update(
     }
 }
 
-const RECENT_STATUSES_QUERY: &str = "
-    WITH ranked_statuses AS (
-        SELECT
-            workflow_id,
-            workflow_instance_id,
-            status,
-            timestamp_ms,
-            ROW_NUMBER() OVER (PARTITION BY workflow_id ORDER BY timestamp_ms DESC) as rn
-        FROM workflow_run_status
-    )
-    SELECT
-        workflow_id,
-        workflow_instance_id,
-        CAST(status AS VARCHAR) as status,
-        timestamp_ms
-    FROM ranked_statuses
-    WHERE rn = 1
-    ORDER BY timestamp_ms DESC
-    LIMIT 10
-";
-
 /// handler to get the latest status updates for the 10 most recent workflows.
-/// Runs on the blocking pool with its own connection.
-pub async fn handle_get_recent_workflow_statuses(db_client: DBClient) -> ClientResponseMessage {
-    let result = db_client
-        .query_blocking(|cnxn| {
-            let mut stmt = cnxn
-                .prepare(RECENT_STATUSES_QUERY)
-                .map_err(|e| GenericError::DBError(format!("Failed to prepare query: {e}")))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok(WorkflowStatusUpdate::new(
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                    ))
-                })
-                .map_err(|e| GenericError::DBError(e.to_string()))?;
-            rows.map(|r| r.map_err(|e| GenericError::DBError(e.to_string())))
-                .collect::<Result<Vec<WorkflowStatusUpdate>, GenericError>>()
-        })
-        .await;
-
-    match result {
-        Ok(status_updates) => match serde_json::to_string(&status_updates) {
-            Ok(json) => ClientResponseMessage::SuccessWithPayload(json),
-            Err(e) => ClientResponseMessage::ServerError(format!(
-                "Failed to serialize status updates: {:?}",
-                e
-            )),
-        },
-        Err(e) => ClientResponseMessage::ServerError(format!("Database query failed: {:?}", e)),
-    }
+/// Answered from memory.
+pub fn handle_get_recent_workflow_statuses(
+    state: &PrincipalState,
+) -> (ClientResponseMessage, usize) {
+    let response = match serde_json::to_string(&state.recent_workflow_statuses(10)) {
+        Ok(json) => ClientResponseMessage::SuccessWithPayload(json),
+        Err(e) => ClientResponseMessage::ServerError(format!(
+            "Failed to serialize status updates: {:?}",
+            e
+        )),
+    };
+    (response, 0)
 }
 
 /// Handler for log queries. Runs on the blocking pool with its own connection.
@@ -350,18 +308,40 @@ pub async fn handle_fetch_task(
     // process this type of task
     let mut queue = state.task_queue.clone();
     if let Some(task) = queue.get().await {
-        info!(
-            "Agent {agent_id} requested workflow | Sending workflow -> {}",
-            task.name(),
-        );
         info!("Current task queue size: {}", queue.size().await);
-        let payload = task.to_string();
-        state.add_lease(task, agent_id);
-        (ClientResponseMessage::SuccessWithPayload(payload), 0)
+        (lease_to_agent(state, agent_id, task), 0)
     } else {
         trace!("No task found - sending empty success to client");
         (ClientResponseMessage::Success, 0)
     }
+}
+
+/// Long-poll version of [`handle_fetch_task`]: if the queue is empty, wait up to
+/// `wait` for a workflow to be queued before replying.
+pub async fn handle_fetch_task_wait(
+    state: PrincipalState,
+    agent_id: String,
+    wait: Duration,
+) -> ClientResponseMessage {
+    let mut queue = state.task_queue.clone();
+    match timeout(wait.min(MAX_FETCH_WAIT), queue.get_wait()).await {
+        Ok(workflow) => lease_to_agent(&state, agent_id, workflow),
+        Err(_) => ClientResponseMessage::Success,
+    }
+}
+
+fn lease_to_agent(
+    state: &PrincipalState,
+    agent_id: String,
+    workflow: Workflow,
+) -> ClientResponseMessage {
+    info!(
+        "Agent {agent_id} requested workflow | Sending workflow -> {}",
+        workflow.name(),
+    );
+    let payload = workflow.to_string();
+    state.add_lease(workflow, agent_id);
+    ClientResponseMessage::SuccessWithPayload(payload)
 }
 
 /// Mark workflows as CRASHED and, if enabled, put them back on the task queue
@@ -378,11 +358,7 @@ pub async fn crash_workflows(state: &PrincipalState, running: HashMap<String, St
             RunStatus::CRASHED.to_string(),
             timestamp_ms,
         );
-        if let Err(e) = state
-            .status_writer
-            .write(StatusRecord::Workflow(item))
-            .await
-        {
+        if let Err(e) = state.record_workflow_status(item).await {
             log::error!("Failed to mark workflow instance {wf_instance_id} as CRASHED: {e}");
         }
         if requeue {
@@ -430,80 +406,73 @@ mod tests {
         assert!(state.leases.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn test_get_recent_workflow_statuses() {
-        let db_client = DBClient::new(None).unwrap();
+    fn status(wf: &str, instance: &str, status: RunStatus, ts: u64) -> WorkflowStatusUpdate {
+        WorkflowStatusUpdate::new(wf.to_string(), instance.to_string(), status.to_string(), ts)
+    }
 
-        // Insert multiple workflow status updates
-        let status_updates = vec![
-            WorkflowStatusUpdate::new(
-                "workflow_1".to_string(),
-                "instance_1a".to_string(),
-                RunStatus::RUNNING.to_string(),
-                1234567890_u64,
-            ),
-            WorkflowStatusUpdate::new(
-                "workflow_1".to_string(),
-                "instance_1b".to_string(),
-                RunStatus::COMPLETED.to_string(),
-                1234567900_u64, // More recent
-            ),
-            WorkflowStatusUpdate::new(
-                "workflow_2".to_string(),
-                "instance_2a".to_string(),
-                RunStatus::FAILED.to_string(),
-                1234567895_u64,
-            ),
-        ];
-
-        db_client
-            .batch_load("workflow_run_status", status_updates.clone())
-            .await
-            .expect("Failed to insert status updates");
-
-        // Test retrieving recent statuses
-        let response = handle_get_recent_workflow_statuses(db_client.clone()).await;
-
-        match response {
+    fn recent(state: &PrincipalState) -> Vec<WorkflowStatusUpdate> {
+        match handle_get_recent_workflow_statuses(state).0 {
             ClientResponseMessage::SuccessWithPayload(payload) => {
-                let retrieved: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
-
-                // Should get 2 workflows (latest for each)
-                assert_eq!(retrieved.len(), 2);
-
-                // workflow_1 should have the most recent status (instance_1b)
-                let wf1 = retrieved
-                    .iter()
-                    .find(|s| s.workflow_id() == "workflow_1")
-                    .unwrap();
-                assert_eq!(wf1.workflow_instance_id(), "instance_1b");
-                assert_eq!(wf1.status(), &RunStatus::COMPLETED.to_string());
-
-                // workflow_2 should have its only status
-                let wf2 = retrieved
-                    .iter()
-                    .find(|s| s.workflow_id() == "workflow_2")
-                    .unwrap();
-                assert_eq!(wf2.workflow_instance_id(), "instance_2a");
-                assert_eq!(wf2.status(), &RunStatus::FAILED.to_string());
+                serde_json::from_str(&payload).unwrap()
             }
-            _ => panic!("Expected SuccessWithPayload, got {:?}", response),
+            other => panic!("Expected SuccessWithPayload, got {:?}", other),
         }
     }
 
+    /// Statuses from before a restart are loaded from the database, then
+    /// updated in memory.
     #[tokio::test]
-    async fn test_get_recent_workflow_statuses_no_results() {
+    async fn test_get_recent_workflow_statuses() {
         let db_client = DBClient::new(None).unwrap();
+        db_client
+            .batch_load(
+                "workflow_run_status",
+                vec![
+                    status("workflow_1", "1a", RunStatus::RUNNING, 100),
+                    // same millisecond: the later row wins
+                    status("workflow_1", "1b", RunStatus::RUNNING, 200),
+                    status("workflow_1", "1b", RunStatus::COMPLETED, 200),
+                    status("workflow_2", "2a", RunStatus::FAILED, 150),
+                ],
+            )
+            .await
+            .expect("Failed to insert status updates");
+        let state = PrincipalState::new(
+            WorkflowStore::from_dir("./test_artifacts/workflows")
+                .await
+                .unwrap(),
+            db_client,
+        )
+        .unwrap();
+        assert_eq!(
+            recent(&state),
+            vec![
+                status("workflow_1", "1b", RunStatus::COMPLETED, 200),
+                status("workflow_2", "2a", RunStatus::FAILED, 150),
+            ]
+        );
 
-        let response = handle_get_recent_workflow_statuses(db_client).await;
+        let newer = status("workflow_2", "2b", RunStatus::RUNNING, 300);
+        state.record_workflow_status(newer.clone()).await.unwrap();
+        // an out-of-date update doesn't replace a newer one
+        let stale = status("workflow_2", "2a", RunStatus::CRASHED, 250);
+        state.record_workflow_status(stale).await.unwrap();
+        assert_eq!(recent(&state)[0], newer);
+    }
 
-        match response {
-            ClientResponseMessage::SuccessWithPayload(payload) => {
-                let retrieved: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
-                assert_eq!(retrieved.len(), 0);
-            }
-            _ => panic!("Expected SuccessWithPayload, got {:?}", response),
+    #[tokio::test]
+    async fn test_get_recent_workflow_statuses_limit() {
+        let state = test_state().await;
+        assert!(recent(&state).is_empty());
+        for i in 0..12 {
+            state
+                .record_workflow_status(status(&format!("wf{i}"), "i", RunStatus::RUNNING, i))
+                .await
+                .unwrap();
         }
+        let rows = recent(&state);
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0].workflow_id(), "wf11");
     }
 
     /// Status updates reach the database through the status writer.
@@ -518,15 +487,19 @@ mod tests {
             RunStatus::RUNNING,
         )
         .await;
-        state.status_writer.sync().await.unwrap();
-        match handle_get_recent_workflow_statuses(state.db_client.clone()).await {
-            ClientResponseMessage::SuccessWithPayload(payload) => {
-                let rows: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].workflow_instance_id(), "inst");
-            }
-            other => panic!("unexpected {:?}", other),
-        }
+        state.sync_statuses().await;
+        let instance: String = state
+            .db_client
+            .lock_inner_client()
+            .await
+            .query_row(
+                "SELECT workflow_instance_id FROM workflow_run_status",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(instance, "inst");
+        assert_eq!(recent(&state)[0].workflow_instance_id(), "inst");
     }
 
     #[tokio::test]
@@ -542,15 +515,8 @@ mod tests {
         let mut running = HashMap::new();
         running.insert("inst-1".to_string(), "not-in-store".to_string());
         crash_workflows(&state, running).await;
-        state.status_writer.sync().await.unwrap();
         assert_eq!(state.task_queue.size().await, 0);
         // still recorded as crashed
-        match handle_get_recent_workflow_statuses(state.db_client.clone()).await {
-            ClientResponseMessage::SuccessWithPayload(payload) => {
-                let rows: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
-                assert_eq!(rows[0].status(), &RunStatus::CRASHED.to_string());
-            }
-            other => panic!("unexpected {:?}", other),
-        }
+        assert_eq!(recent(&state)[0].status(), &RunStatus::CRASHED.to_string());
     }
 }

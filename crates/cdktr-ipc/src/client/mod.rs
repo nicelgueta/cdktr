@@ -7,9 +7,12 @@ use cdktr_core::{
 };
 use cdktr_workflow::Workflow;
 use log::{debug, error, info, warn};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use zeromq::ZmqMessage;
+
+/// Minimum time between requests for work that come back empty
+const MIN_FETCH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// A cloneable handle to the principal server, backed by persistent DEALER sockets.
 ///
@@ -120,9 +123,12 @@ impl PrincipalClient {
         }
     }
 
-    /// Poll the principal for the next workflow. Returns `NoDataException` when empty.
-    pub async fn fetch_next_workflow(&self) -> Result<Workflow, GenericError> {
-        let msg: ZmqMessage = PrincipalAPI::FetchWorkflow(self.instance_id.clone()).into();
+    /// Ask the principal for the next workflow, letting it hold the request for
+    /// up to `wait` if it has none. Returns `NoDataException` when still empty.
+    pub async fn fetch_next_workflow(&self, wait: Duration) -> Result<Workflow, GenericError> {
+        let msg: ZmqMessage =
+            PrincipalAPI::FetchWorkflow(self.instance_id.clone(), Some(wait.as_millis() as u64))
+                .into();
         let reply = self.request_with_retry(msg).await?;
         match ClientResponseMessage::from(reply) {
             ClientResponseMessage::Success => {
@@ -148,17 +154,21 @@ impl PrincipalClient {
         }
     }
 
-    /// Block (polling) until a workflow is available from the principal.
-    pub async fn wait_next_workflow(
-        &self,
-        sleep_interval: Duration,
-    ) -> Result<Workflow, GenericError> {
+    /// Wait until a workflow is available from the principal.
+    ///
+    /// Each request is held open by the principal until there is work or the
+    /// wait runs out, so a queued workflow arrives straight away.
+    pub async fn wait_next_workflow(&self) -> Result<Workflow, GenericError> {
+        // leave enough of the request timeout for the reply to get back
+        let wait = get_default_zmq_timeout() * 2 / 3;
         loop {
-            match self.fetch_next_workflow().await {
+            let started = Instant::now();
+            match self.fetch_next_workflow(wait).await {
                 Ok(wf) => return Ok(wf),
                 Err(GenericError::NoDataException(_)) => {
-                    sleep(sleep_interval).await;
-                    continue;
+                    // an older principal ignores the wait and replies at once;
+                    // don't flood it with requests
+                    sleep(MIN_FETCH_INTERVAL.saturating_sub(started.elapsed())).await;
                 }
                 Err(e) => return Err(e),
             }

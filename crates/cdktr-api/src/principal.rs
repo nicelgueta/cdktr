@@ -40,13 +40,16 @@ pub enum PrincipalAPI {
     /// Args:
     ///     agent_id, task_id, task_execution_id, workflow_instance_id, status
     TaskStatusUpdate(String, String, String, String, RunStatus),
-    /// An endpoint that can be polled for work by Agents. Agents provide their
+    /// An endpoint that Agents request work from. Agents provide their
     /// instance id token (agent_id) and if there is work available on the task queue
     /// then the principal will pop a task from the global queue and provide it to the agent
     /// if not, it will just send a simple Success (OK) message
     /// Args:
     ///     agent_id
-    FetchWorkflow(String),
+    ///     wait_ms (optional): if the queue is empty, how long the principal may
+    ///         hold the request waiting for work before replying. Must be shorter
+    ///         than the client's request timeout. Without it the reply is immediate.
+    FetchWorkflow(String, Option<u64>),
     /// Run a query to read logs from the database
     /// Args:
     ///     end_timestamp_ms (optional): filter to results older than this timestamp.
@@ -163,7 +166,15 @@ impl TryFrom<ZMQArgs> for PrincipalAPI {
                 None => Err(GenericError::ParseError("Missing arg AGENT_ID".to_string())),
             },
             "FETCHWORKFLOW" => match args.next() {
-                Some(agent_id) => Ok(Self::FetchWorkflow(agent_id)),
+                Some(agent_id) => {
+                    let wait_ms = match args.next().filter(|w| !w.is_empty()) {
+                        Some(w) => Some(w.parse().map_err(|_| {
+                            GenericError::ParseError("Not a valid WAIT_MS".to_string())
+                        })?),
+                        None => None,
+                    };
+                    Ok(Self::FetchWorkflow(agent_id, wait_ms))
+                }
                 None => Err(GenericError::ParseError("Missing agent id".to_string())),
             },
             "QUERYLOGS" => match args.next() {
@@ -306,9 +317,10 @@ impl API for PrincipalAPI {
                     "AGENTTASKSTATUS\x01{agent_id}\x01{task_id}\x01{task_exe_id}\x01{workflow_instance_id}\x01{status}"
                 )
             }
-            Self::FetchWorkflow(agent_id) => {
-                format!("FETCHWORKFLOW\x01{agent_id}")
-            }
+            Self::FetchWorkflow(agent_id, wait_ms) => match wait_ms {
+                Some(wait_ms) => format!("FETCHWORKFLOW\x01{agent_id}\x01{wait_ms}"),
+                None => format!("FETCHWORKFLOW\x01{agent_id}"),
+            },
             Self::QueryLogs(end_ts, start_ts, wf_id, wf_ins_id, verbose, page) => {
                 format!(
                     "QUERYLOGS\x01{}\x01{}\x01{}\x01{}\x01{}{}",
@@ -451,6 +463,22 @@ mod tests {
             }
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_fetch_workflow_roundtrip() {
+        // older agents send no wait
+        for wait in [None, Some(2000)] {
+            let msg: ZmqMessage = PrincipalAPI::FetchWorkflow("ag".to_string(), wait).into();
+            match PrincipalAPI::try_from(msg).unwrap() {
+                PrincipalAPI::FetchWorkflow(id, w) => {
+                    assert_eq!(id, "ag");
+                    assert_eq!(w, wait);
+                }
+                other => panic!("unexpected {:?}", other),
+            }
+        }
+        assert!(PrincipalAPI::try_from(ZmqMessage::from("FETCHWORKFLOW\x01ag\x01soon")).is_err());
     }
 
     #[test]

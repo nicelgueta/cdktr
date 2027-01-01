@@ -20,6 +20,36 @@ const RUN_TOKEN_TTL: Duration = Duration::from_secs(600);
 /// Maximum number of status records written to DuckDB in one append.
 const STATUS_WRITE_BATCH: usize = 1000;
 
+/// The latest status row of each workflow. Rows written in the same millisecond
+/// are ordered by insertion.
+const LATEST_STATUSES_QUERY: &str = "
+    SELECT workflow_id, workflow_instance_id, CAST(status AS VARCHAR), timestamp_ms
+    FROM workflow_run_status
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY workflow_id ORDER BY timestamp_ms DESC, rowid DESC
+    ) = 1
+";
+
+fn load_latest_statuses(
+    db_client: &DBClient,
+) -> Result<HashMap<String, WorkflowStatusUpdate>, GenericError> {
+    let db_err = |e: duckdb::Error| GenericError::DBError(e.to_string());
+    let cnxn = db_client.new_connection()?;
+    let mut stmt = cnxn.prepare(LATEST_STATUSES_QUERY).map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkflowStatusUpdate::new(
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })
+        .map_err(db_err)?;
+    rows.map(|r| r.map(|s| (s.workflow_id().to_string(), s)).map_err(db_err))
+        .collect()
+}
+
 /// A workflow handed to an agent by FetchWorkflow that hasn't been confirmed
 /// with a RUNNING status update yet.
 #[derive(Debug, Clone)]
@@ -37,7 +67,10 @@ pub struct PrincipalState {
     pub task_queue: AsyncQueue<Workflow>,
     pub workflows: WorkflowStore,
     pub db_client: DBClient,
-    pub status_writer: StatusWriter,
+    status_writer: StatusWriter,
+    /// workflow_id -> its latest status. Loaded from the database at startup and
+    /// kept current by `record_workflow_status`.
+    latest_statuses: Arc<std::sync::Mutex<HashMap<String, WorkflowStatusUpdate>>>,
     /// agent_id -> (workflow_instance_id -> workflow_id) currently running on that agent
     pub agent_workflows: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     pub leases: Arc<std::sync::Mutex<Vec<Lease>>>,
@@ -53,12 +86,17 @@ pub struct PrincipalState {
 impl PrincipalState {
     pub fn new(workflows: WorkflowStore, db_client: DBClient) -> Result<Self, GenericError> {
         let status_writer = StatusWriter::spawn(&db_client)?;
+        let latest_statuses = load_latest_statuses(&db_client).unwrap_or_else(|e| {
+            warn!("Could not load past workflow statuses - starting without them: {e}");
+            HashMap::new()
+        });
         Ok(Self {
             live_agents: AgentRegistry::new(),
             task_queue: AsyncQueue::new(),
             workflows,
             db_client,
             status_writer,
+            latest_statuses: Arc::new(std::sync::Mutex::new(latest_statuses)),
             agent_workflows: Arc::new(Mutex::new(HashMap::new())),
             leases: Arc::new(std::sync::Mutex::new(Vec::new())),
             run_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -69,6 +107,55 @@ impl PrincipalState {
                 usize
             ) as u64),
         })
+    }
+
+    /// Make `status` the latest of its workflow (unless a newer one is known)
+    /// and queue it to be written to the database.
+    pub async fn record_workflow_status(
+        &self,
+        status: WorkflowStatusUpdate,
+    ) -> Result<(), GenericError> {
+        {
+            let mut latest = self
+                .latest_statuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match latest.get_mut(status.workflow_id()) {
+                Some(known) if known.timestamp_ms() > status.timestamp_ms() => {}
+                Some(known) => *known = status.clone(),
+                None => {
+                    latest.insert(status.workflow_id().to_string(), status.clone());
+                }
+            }
+        }
+        self.status_writer
+            .write(StatusRecord::Workflow(status))
+            .await
+    }
+
+    /// Queue a task status to be written to the database.
+    pub async fn record_task_status(&self, status: TaskStatusUpdate) -> Result<(), GenericError> {
+        self.status_writer.write(StatusRecord::Task(status)).await
+    }
+
+    /// Latest status of the `limit` most recently updated workflows, newest first.
+    pub fn recent_workflow_statuses(&self, limit: usize) -> Vec<WorkflowStatusUpdate> {
+        let mut statuses: Vec<WorkflowStatusUpdate> = self
+            .latest_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        statuses.sort_by_key(|s| std::cmp::Reverse(s.timestamp_ms()));
+        statuses.truncate(limit);
+        statuses
+    }
+
+    /// Wait until every status recorded so far is in the database.
+    #[cfg(test)]
+    pub async fn sync_statuses(&self) {
+        self.status_writer.sync().await.unwrap()
     }
 
     /// Record that `workflow` was handed to `agent_id` and is awaiting RUNNING.
