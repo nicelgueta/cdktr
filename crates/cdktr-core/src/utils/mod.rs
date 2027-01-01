@@ -29,6 +29,35 @@ pub fn get_instance_id() -> String {
     format!("{}@{}", whoami::username(), whoami::devicename(),)
 }
 
+/// Agent id: `user@host/AG{suffix}-{pid}`. The pid keeps two agents on the
+/// same host distinct even when neither sets a suffix.
+pub fn get_agent_id(suffix: Option<&str>) -> String {
+    format!(
+        "{}/AG{}-{}",
+        get_instance_id(),
+        suffix.unwrap_or(""),
+        std::process::id()
+    )
+}
+
+/// A token that is unique for this process's lifetime and very unlikely to
+/// collide across processes. Used to make requests safe to retry.
+pub fn new_request_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!(
+        "{:x}-{:x}-{:x}",
+        std::process::id(),
+        nanos,
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 pub fn str_or_blank<T: ToString>(s: Option<T>) -> String {
     match s {
         Some(t) => t.to_string(),

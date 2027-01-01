@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use task_tracker::TaskTracker;
 use task_tracker::ThreadSafeTaskTracker;
-use tokio::sync::{Mutex, Semaphore};
 use tokio::sync::mpsc;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
@@ -97,19 +97,23 @@ pub struct TaskManager {
 }
 
 impl TaskManager {
-    pub async fn new(instance_id: String, max_concurrent_workflows: usize) -> Self {
+    pub async fn new(
+        instance_id: String,
+        max_concurrent_workflows: usize,
+    ) -> Result<Self, GenericError> {
         let principal_client = PrincipalClient::new(instance_id.clone());
-        let logs_socket = LogsPublisher::connect()
-            .await
-            .expect("Failed to connect logs PUSH socket");
-        Self {
+        let logs_socket = LogsPublisher::connect().await.map_err(|e| {
+            error!("Failed to connect logs PUSH socket to principal: {}", e);
+            e
+        })?;
+        Ok(Self {
             instance_id,
             max_concurrent_workflows,
             workflow_slots: Arc::new(Semaphore::new(max_concurrent_workflows)),
             principal_client,
             name_gen: Arc::new(Mutex::new(EternalSlugGenerator::new(2).unwrap())),
             logs_socket,
-        }
+        })
     }
 
     pub async fn start(&mut self) -> Result<(), GenericError> {
@@ -450,14 +454,13 @@ async fn run_in_executor(
             // run the executor in its own task so a panic inside it is caught and
             // the task is still marked as finished in the tracker (otherwise the
             // workflow loop would wait on it forever)
-            let flow_result = match tokio::spawn(async move {
-                executable_task.run(stdout_tx, stderr_tx).await
-            })
-            .await
-            {
-                Ok(res) => res,
-                Err(e) => FlowExecutionResult::CRASHED(format!("Executor panicked: {e}")),
-            };
+            let flow_result =
+                match tokio::spawn(async move { executable_task.run(stdout_tx, stderr_tx).await })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => FlowExecutionResult::CRASHED(format!("Executor panicked: {e}")),
+                };
             match flow_result {
                 FlowExecutionResult::SUCCESS => {
                     info!(

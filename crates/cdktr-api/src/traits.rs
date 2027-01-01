@@ -48,11 +48,13 @@ pub trait API: Into<ZmqMessage> + TryFrom<ZmqMessage> + TryFrom<String> + TryFro
 
     fn get_tcp_uri(&self) -> String;
 
-    /// Default implementation for sending the message to a destination ROUTER socket
+    /// Default implementation for sending the message to a destination ROUTER socket.
+    /// Reuses one process-wide connection per destination rather than opening a
+    /// socket per call.
     async fn send(self) -> Result<ClientResponseMessage, GenericError> {
         let tcp_uri = self.get_tcp_uri();
         trace!("Requesting @ {} with msg: {}", tcp_uri, self.to_string());
-        let connection = PrincipalConnection::new_from_uri(tcp_uri);
+        let connection = PrincipalConnection::shared(tcp_uri);
         let zmq_m = connection.request(self.into()).await.map_err(|e| {
             if let GenericError::ZMQTimeoutError = e {
                 GenericError::PrincipalTimeoutError

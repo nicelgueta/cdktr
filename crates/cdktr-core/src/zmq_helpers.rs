@@ -5,14 +5,16 @@ use crate::{
     macros,
     utils::get_default_zmq_timeout,
 };
-use log::{error, info, warn};
+use log::{debug, info, warn};
+use std::{collections::HashMap, sync::OnceLock};
 use tokio::{
     sync::{mpsc, oneshot},
-    time::timeout,
+    task::JoinHandle,
+    time::{Instant, sleep_until, timeout},
 };
 use zeromq::{
-    DealerSocket, PubSocket, PullSocket, PushSocket, RepSocket, ReqSocket, RouterSocket, Socket,
-    SocketRecv, SocketSend, SubSocket, ZmqMessage,
+    DealerSendHalf, DealerSocket, PubSocket, PullSocket, PushSocket, RepSocket, ReqSocket,
+    RouterSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage,
 };
 
 pub static ZMQ_MESSAGE_DELIMITER: u8 = b'\x01';
@@ -234,17 +236,24 @@ pub fn format_zmq_msg_str(args: Vec<&str>) -> String {
     }
 }
 
-type ConnectionRequest = (
+/// A request for a [`PrincipalConnection`] consumer: the message and where to
+/// send the reply.
+pub type ConnectionRequest = (
     ZmqMessage,
     oneshot::Sender<Result<ZmqMessage, GenericError>>,
 );
 
-/// A cheaply-cloneable handle to a persistent DEALER socket actor task.
+/// A cheaply-cloneable handle for sending requests to the principal.
 ///
-/// Each `PrincipalConnection` clones the same `mpsc::Sender`, meaning all
-/// callers share a single long-lived underlying `DealerSocket`. Requests are
-/// serialised through the channel so the socket never has concurrent in-flight
-/// messages.
+/// Over TCP, all clones share one long-lived DEALER socket owned by an actor
+/// task. Every request carries a request-ID frame (`[id][payload]`) which the
+/// server echoes back, so many requests can be in flight at once and replies
+/// may arrive in any order. A reply that arrives after its request timed out
+/// is matched by ID and discarded, so it can never be handed to a different
+/// caller.
+///
+/// A connection can also be in-process (see [`PrincipalConnection::in_process`]),
+/// in which case requests go straight to the server loop over a channel.
 #[derive(Clone)]
 pub struct PrincipalConnection {
     tx: mpsc::Sender<ConnectionRequest>,
@@ -257,12 +266,45 @@ impl PrincipalConnection {
 
     /// Create a connection from a full TCP URI string (e.g. "tcp://127.0.0.1:5555").
     pub fn new_from_uri(uri: String) -> Self {
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(256);
         tokio::spawn(connection_actor(uri, rx));
         Self { tx }
     }
 
-    /// Send a request and await the reply using the persistent DEALER socket.
+    /// Returns a process-wide connection for `uri`, creating it on first use.
+    ///
+    /// Use this for one-off calls instead of creating a new connection (and
+    /// socket) per request. If the runtime that owned a cached connection has
+    /// gone away, a fresh one is created.
+    pub fn shared(uri: String) -> Self {
+        static SHARED: OnceLock<std::sync::Mutex<HashMap<String, PrincipalConnection>>> =
+            OnceLock::new();
+        let mut map = SHARED
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = map.get(&uri) {
+            if !conn.tx.is_closed() {
+                return conn.clone();
+            }
+        }
+        let conn = Self::new_from_uri(uri.clone());
+        map.insert(uri, conn.clone());
+        conn
+    }
+
+    /// An in-process connection. Requests sent through the returned handle are
+    /// delivered unchanged to the returned receiver (no request-ID framing); the
+    /// consumer is expected to answer each one on its oneshot.
+    pub fn in_process(buffer: usize) -> (Self, mpsc::Receiver<ConnectionRequest>) {
+        let (tx, rx) = mpsc::channel(buffer);
+        (Self { tx }, rx)
+    }
+
+    /// Send a request and await the reply.
+    ///
+    /// Always resolves within roughly the connect timeout plus the request
+    /// timeout (`CDKTR_DEFAULT_ZMQ_TIMEOUT_MS` each).
     pub async fn request(&self, msg: ZmqMessage) -> Result<ZmqMessage, GenericError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -275,52 +317,151 @@ impl PrincipalConnection {
     }
 }
 
-async fn connection_actor(uri: String, mut rx: mpsc::Receiver<ConnectionRequest>) {
-    let mut dealer: Option<DealerSocket> = None;
-
-    while let Some((msg, reply_tx)) = rx.recv().await {
-        if dealer.is_none() {
-            info!("(Re)connecting DEALER to {}", uri);
-            // zeromq's connect() retries refused connections forever, so it
-            // must be bounded or every caller hangs while the principal is down.
-            match timeout(get_default_zmq_timeout(), get_zmq_dealer(&uri)).await {
-                Ok(Ok(d)) => dealer = Some(d),
-                Ok(Err(e)) => {
-                    error!("Failed to connect DEALER to {}: {}", uri, e);
-                    let _ = reply_tx.send(Err(e));
-                    continue;
-                }
-                Err(_) => {
-                    warn!("Timed out connecting DEALER to {}", uri);
-                    let _ = reply_tx.send(Err(GenericError::ZMQTimeoutError));
-                    continue;
-                }
-            }
-        }
-
-        let result = send_recv_on_dealer(dealer.as_mut().unwrap(), msg).await;
-        if result.is_err() {
-            warn!("DEALER error — invalidating socket for clean retry");
-            dealer = None;
-        }
-        let _ = reply_tx.send(result);
+/// A connected DEALER: the send half, plus a channel fed by a task that owns
+/// the recv half.
+struct LiveDealer {
+    send: DealerSendHalf,
+    incoming: mpsc::Receiver<Result<ZmqMessage, GenericError>>,
+    reader: JoinHandle<()>,
+}
+impl Drop for LiveDealer {
+    fn drop(&mut self) {
+        self.reader.abort();
     }
 }
 
-async fn send_recv_on_dealer(
-    dealer: &mut DealerSocket,
-    msg: ZmqMessage,
-) -> Result<ZmqMessage, GenericError> {
-    let duration = get_default_zmq_timeout();
-    match timeout(duration, dealer.send(msg)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => return Err(GenericError::ZMQError(e.to_string())),
+async fn connect_dealer(uri: &str) -> Result<LiveDealer, GenericError> {
+    // zeromq's connect() retries refused connections forever, so it must be
+    // bounded or every caller hangs while the principal is down.
+    let dealer = match timeout(get_default_zmq_timeout(), get_zmq_dealer(uri)).await {
+        Ok(res) => res?,
         Err(_) => return Err(GenericError::ZMQTimeoutError),
+    };
+    let (send, mut recv) = dealer.split();
+    let (in_tx, incoming) = mpsc::channel(256);
+    let reader = tokio::spawn(async move {
+        loop {
+            let res = recv
+                .recv()
+                .await
+                .map_err(|e| GenericError::ZMQError(e.to_string()));
+            let failed = res.is_err();
+            if in_tx.send(res).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+    Ok(LiveDealer {
+        send,
+        incoming,
+        reader,
+    })
+}
+
+fn fail_all(
+    pending: &mut HashMap<u64, (oneshot::Sender<Result<ZmqMessage, GenericError>>, Instant)>,
+    err: &GenericError,
+) {
+    for (_, (reply_tx, _)) in pending.drain() {
+        let _ = reply_tx.send(Err(err.clone()));
     }
-    match timeout(duration, dealer.recv()).await {
-        Ok(Ok(reply)) => Ok(reply),
-        Ok(Err(e)) => Err(GenericError::ZMQError(e.to_string())),
-        Err(_) => Err(GenericError::ZMQTimeoutError),
+}
+
+async fn connection_actor(uri: String, mut rx: mpsc::Receiver<ConnectionRequest>) {
+    let request_timeout = get_default_zmq_timeout();
+    let mut dealer: Option<LiveDealer> = None;
+    let mut pending: HashMap<u64, (oneshot::Sender<Result<ZmqMessage, GenericError>>, Instant)> =
+        HashMap::new();
+    let mut next_id: u64 = 0;
+
+    loop {
+        // wake exactly when the oldest in-flight request is due to time out
+        let next_deadline = pending.values().map(|(_, deadline)| *deadline).min();
+        tokio::select! {
+            req = rx.recv() => {
+                let Some((msg, reply_tx)) = req else { break };
+                if dealer.is_none() {
+                    info!("(Re)connecting DEALER to {}", uri);
+                    match connect_dealer(&uri).await {
+                        Ok(d) => dealer = Some(d),
+                        Err(e) => {
+                            warn!("Failed to connect DEALER to {}: {}", uri, e);
+                            // requests that queued up during the attempt share its
+                            // outcome, rather than each waiting for its own
+                            while let Ok((_, queued_tx)) = rx.try_recv() {
+                                let _ = queued_tx.send(Err(e.clone()));
+                            }
+                            let _ = reply_tx.send(Err(e));
+                            continue;
+                        }
+                    }
+                }
+                let id = next_id;
+                next_id = next_id.wrapping_add(1);
+                let mut framed = msg;
+                framed.prepend(&ZmqMessage::from(id.to_be_bytes().to_vec()));
+                let live = dealer.as_mut().expect("dealer connected above");
+                let send_res = match timeout(request_timeout, live.send.send(framed)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(GenericError::ZMQError(e.to_string())),
+                    Err(_) => Err(GenericError::ZMQTimeoutError),
+                };
+                match send_res {
+                    Ok(()) => {
+                        pending.insert(id, (reply_tx, Instant::now() + request_timeout));
+                    }
+                    Err(e) => {
+                        warn!("DEALER send failed ({}) - resetting connection", e);
+                        let _ = reply_tx.send(Err(e.clone()));
+                        fail_all(&mut pending, &e);
+                        dealer = None;
+                    }
+                }
+            }
+            incoming = async { dealer.as_mut().expect("guarded").incoming.recv().await }, if dealer.is_some() => {
+                match incoming {
+                    Some(Ok(mut reply)) => {
+                        if reply.len() < 2 {
+                            warn!("Discarding reply without a request id frame");
+                            continue;
+                        }
+                        let body = reply.split_off(1);
+                        let id_frame = reply.get(0).expect("len checked");
+                        let Ok(id_bytes) = <[u8; 8]>::try_from(id_frame.as_ref()) else {
+                            warn!("Discarding reply with a malformed request id frame");
+                            continue;
+                        };
+                        match pending.remove(&u64::from_be_bytes(id_bytes)) {
+                            Some((reply_tx, _)) => { let _ = reply_tx.send(Ok(body)); }
+                            None => debug!("Discarding late reply for a request that already timed out"),
+                        }
+                    }
+                    Some(Err(e)) => {
+                        warn!("DEALER recv failed ({}) - resetting connection", e);
+                        fail_all(&mut pending, &e);
+                        dealer = None;
+                    }
+                    None => {
+                        let e = GenericError::ZMQError("DEALER reader stopped".to_string());
+                        fail_all(&mut pending, &e);
+                        dealer = None;
+                    }
+                }
+            }
+            _ = sleep_until(next_deadline.unwrap_or_else(Instant::now)), if next_deadline.is_some() => {
+                let now = Instant::now();
+                let expired: Vec<u64> = pending
+                    .iter()
+                    .filter(|(_, (_, deadline))| *deadline <= now)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in expired {
+                    if let Some((reply_tx, _)) = pending.remove(&id) {
+                        let _ = reply_tx.send(Err(GenericError::ZMQTimeoutError));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -460,6 +601,28 @@ mod tests {
             .await
             .expect("request() hung instead of returning an error");
         assert!(matches!(res, Err(GenericError::ZMQTimeoutError)));
+    }
+
+    /// Requests queued behind a failing connect share its outcome, so many
+    /// callers don't wait one connect timeout after another.
+    #[tokio::test]
+    async fn test_queued_requests_fail_together_when_server_down() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port() as usize;
+        let conn = PrincipalConnection::new("127.0.0.1", port);
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let conn = conn.clone();
+            set.spawn(async move { conn.request(ZmqMessage::from("PING")).await });
+        }
+        // well under the time five consecutive connect attempts would take
+        let all = timeout(get_default_zmq_timeout() * 2, set.join_all())
+            .await
+            .expect("queued requests waited for separate connect attempts");
+        assert!(all.iter().all(|r| r.is_err()));
     }
 
     #[test]

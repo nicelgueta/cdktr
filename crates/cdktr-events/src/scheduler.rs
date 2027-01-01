@@ -108,7 +108,7 @@ impl EventListener for Scheduler {
     }
 
     async fn run_workflow(&mut self, workflow_id: &str) -> Result<(), GenericError> {
-        let msg = PrincipalAPI::RunTask(workflow_id.to_string()).into();
+        let msg = PrincipalAPI::run_task(workflow_id).into();
         let response = self.connection.request(msg).await?;
         match ClientResponseMessage::from(response) {
             ClientResponseMessage::Success => Ok(()),
@@ -121,10 +121,10 @@ impl EventListener for Scheduler {
     }
 }
 impl Scheduler {
-    pub async fn new() -> Result<Self, GenericError> {
-        let host = get_cdktr_setting!(CDKTR_PRINCIPAL_HOST);
-        let port = get_cdktr_setting!(CDKTR_PRINCIPAL_PORT, usize);
-        let connection = PrincipalConnection::new(&host, port);
+    /// `connection` is how the scheduler reaches the principal. When the
+    /// scheduler runs inside the principal process this should be an
+    /// in-process connection (see [`PrincipalConnection::in_process`]).
+    pub async fn new(connection: PrincipalConnection) -> Result<Self, GenericError> {
         let workflows = Self::get_workflows(&connection).await?;
         let workflows_len = workflows.len();
         info!(

@@ -56,3 +56,17 @@ pub static CDKTR_TUI_STATUS_REFRESH_INTERVAL_MS: usize = 1000;
 /// Agent heartbeat timeout in milliseconds. If an agent hasn't sent a heartbeat
 /// within this duration, any running workflows will be marked as CRASHED
 pub static CDKTR_AGENT_HEARTBEAT_TIMEOUT_MS: usize = 30_000;
+
+/// How long a workflow handed to an agent by FetchWorkflow stays leased to it
+/// waiting for the agent's RUNNING status update. If no RUNNING arrives in time
+/// (for example the fetch reply was lost) the workflow is put back on the queue.
+pub static CDKTR_WORKFLOW_LEASE_TIMEOUT_MS: usize = 30_000;
+
+/// Whether workflows that were running on an agent that timed out are put back
+/// on the task queue (1) or only marked CRASHED (0).
+pub static CDKTR_REQUEUE_CRASHED_WORKFLOWS: usize = 1;
+
+/// How many times in a row a workflow may be re-queued after its agent timed
+/// out. Stops a workflow that kills its agent from being retried forever. The
+/// count resets when a run of the workflow finishes (COMPLETED or FAILED).
+pub static CDKTR_MAX_CRASH_REQUEUES: usize = 3;

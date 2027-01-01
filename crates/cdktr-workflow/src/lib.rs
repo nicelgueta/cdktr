@@ -99,6 +99,16 @@ impl WorkflowStore {
         }
     }
 
+    /// Look a workflow up by store key, falling back to matching `Workflow::id()`
+    /// (the two differ when the store isn't loaded from `CDKTR_WORKFLOW_DIR`).
+    pub async fn find(&self, workflow_id: &str) -> Option<Workflow> {
+        let inner = self.inner.lock().await;
+        inner
+            .get(workflow_id)
+            .or_else(|| inner.values().find(|w| w.id() == workflow_id))
+            .cloned()
+    }
+
     pub fn get_workflow_dir(&self) -> &str {
         self.dir.as_str()
     }

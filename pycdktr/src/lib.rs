@@ -1,8 +1,10 @@
-use cdktr_api::{API, PrincipalAPI, models::ClientResponseMessage};
+use cdktr_api::{PrincipalAPI, models::ClientResponseMessage};
+use cdktr_core::{exceptions::GenericError, zmq_helpers::PrincipalConnection};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use serde_json::Value as JsonValue;
+use zeromq::ZmqMessage;
 
 /// Result returned from Principal API calls
 #[pyclass]
@@ -113,76 +115,81 @@ impl Result {
     }
 }
 
-/// Python wrapper for the Principal API client
+/// Python wrapper for the Principal API client.
+///
+/// Each `Principal` owns one small tokio runtime and one persistent
+/// connection to its principal, reused for every call. Host and port are held
+/// on the object (not in process env vars), so several `Principal`s can point
+/// at different servers. The GIL is released while waiting on the network.
 #[pyclass]
 pub struct Principal {
     host: String,
     port: u16,
+    runtime: tokio::runtime::Runtime,
+    connection: PrincipalConnection,
+}
+
+impl Principal {
+    fn call(&self, py: Python, api: PrincipalAPI) -> PyResult<Result> {
+        let connection = self.connection.clone();
+        let msg: ZmqMessage = api.into();
+        let response = py.allow_threads(|| {
+            self.runtime
+                .block_on(async move { connection.request(msg).await })
+        });
+        match response {
+            Ok(reply) => Result::from_response_with_py(py, ClientResponseMessage::from(reply)),
+            Err(e) => {
+                let e = match e {
+                    GenericError::ZMQTimeoutError => GenericError::PrincipalTimeoutError,
+                    other => other,
+                };
+                Ok(Result {
+                    success: false,
+                    error: Some(e.to_string()),
+                    payload: None,
+                })
+            }
+        }
+    }
 }
 
 #[pymethods]
 impl Principal {
     #[new]
     #[pyo3(signature = (host="localhost".to_string(), port=5561))]
-    fn new(host: String, port: u16) -> Self {
-        // Set environment variable for the Rust code to use
-        std::env::set_var("CDKTR_PRINCIPAL_HOST", &host);
-        std::env::set_var("CDKTR_PRINCIPAL_PORT", port.to_string());
-        Self { host, port }
+    fn new(host: String, port: u16) -> PyResult<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create runtime: {}", e)))?;
+        // the connection's actor task is spawned onto this object's runtime
+        let connection = {
+            let _guard = runtime.enter();
+            PrincipalConnection::new(&host, port as usize)
+        };
+        Ok(Self {
+            host,
+            port,
+            runtime,
+            connection,
+        })
     }
 
     /// Ping the principal to check if it's online
     fn ping(&self, py: Python) -> PyResult<Result> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create runtime: {}", e)))?;
-
-        rt.block_on(async {
-            let api = PrincipalAPI::Ping;
-            match api.send().await {
-                Ok(msg) => Result::from_response_with_py(py, msg),
-                Err(e) => Ok(Result {
-                    success: false,
-                    error: Some(e.to_string()),
-                    payload: None,
-                }),
-            }
-        })
+        self.call(py, PrincipalAPI::Ping)
     }
 
     /// List all workflows in the workflow store
     fn list_workflows(&self, py: Python) -> PyResult<Result> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create runtime: {}", e)))?;
-
-        rt.block_on(async {
-            let api = PrincipalAPI::ListWorkflowStore;
-            match api.send().await {
-                Ok(msg) => Result::from_response_with_py(py, msg),
-                Err(e) => Ok(Result {
-                    success: false,
-                    error: Some(e.to_string()),
-                    payload: None,
-                }),
-            }
-        })
+        self.call(py, PrincipalAPI::ListWorkflowStore)
     }
 
     /// Run a workflow by ID
     fn run_workflow(&self, py: Python, workflow_id: String) -> PyResult<Result> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create runtime: {}", e)))?;
-
-        rt.block_on(async {
-            let api = PrincipalAPI::RunTask(workflow_id);
-            match api.send().await {
-                Ok(msg) => Result::from_response_with_py(py, msg),
-                Err(e) => Ok(Result {
-                    success: false,
-                    error: Some(e.to_string()),
-                    payload: None,
-                }),
-            }
-        })
+        self.call(py, PrincipalAPI::run_task(workflow_id))
     }
 
     /// Query logs from the database
@@ -196,62 +203,26 @@ impl Principal {
         workflow_instance_id: Option<String>,
         verbose: bool,
     ) -> PyResult<Result> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create runtime: {}", e)))?;
-
-        rt.block_on(async {
-            let api = PrincipalAPI::QueryLogs(
+        self.call(
+            py,
+            PrincipalAPI::QueryLogs(
                 end_timestamp_ms,
                 start_timestamp_ms,
                 workflow_id,
                 workflow_instance_id,
                 verbose,
-            );
-            match api.send().await {
-                Ok(msg) => Result::from_response_with_py(py, msg),
-                Err(e) => Ok(Result {
-                    success: false,
-                    error: Some(e.to_string()),
-                    payload: None,
-                }),
-            }
-        })
+            ),
+        )
     }
 
     /// Get recent workflow statuses (last 10 workflows)
     fn get_recent_workflow_statuses(&self, py: Python) -> PyResult<Result> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create runtime: {}", e)))?;
-
-        rt.block_on(async {
-            let api = PrincipalAPI::GetRecentWorkflowStatuses;
-            match api.send().await {
-                Ok(msg) => Result::from_response_with_py(py, msg),
-                Err(e) => Ok(Result {
-                    success: false,
-                    error: Some(e.to_string()),
-                    payload: None,
-                }),
-            }
-        })
+        self.call(py, PrincipalAPI::GetRecentWorkflowStatuses)
     }
 
     /// Get list of all registered agents
     fn get_registered_agents(&self, py: Python) -> PyResult<Result> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to create runtime: {}", e)))?;
-
-        rt.block_on(async {
-            let api = PrincipalAPI::GetRegisteredAgents;
-            match api.send().await {
-                Ok(msg) => Result::from_response_with_py(py, msg),
-                Err(e) => Ok(Result {
-                    success: false,
-                    error: Some(e.to_string()),
-                    payload: None,
-                }),
-            }
-        })
+        self.call(py, PrincipalAPI::GetRegisteredAgents)
     }
 
     fn __repr__(&self) -> String {

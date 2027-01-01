@@ -85,7 +85,7 @@ mod tests {
         let mut join_set: JoinSet<Result<(), GenericError>> = JoinSet::new();
 
         join_set.spawn(async move {
-            let mut log_manager = LogManager::new().await?;
+            let mut log_manager = LogManager::new(None).await?;
             log_manager.start().await;
             Ok(())
         });

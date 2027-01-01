@@ -123,7 +123,7 @@ Within a single workflow, the task manager's DAG-based execution model automatic
 
 cdktr is designed to handle the realities of distributed systems:
 
-**Agent Heartbeats**: Agents send heartbeats to the principal every 5 seconds. If an agent stops responding (crashed, network partition, machine failure), the principal detects this within 30 seconds and marks any workflows running on that agent as CRASHED.
+**Agent Heartbeats**: Agents send heartbeats to the principal every 5 seconds. If an agent stops responding (crashed, network partition, machine failure), the principal detects this within 30 seconds and marks any workflows running on that agent as CRASHED. They are then re-queued for another agent, unless this is disabled.
 
 **Buffered Logs**: When agents lose connection to the principal, they buffer logs locally and continue executing workflows. When the connection restores, buffered logs are sent to the principal. This prevents log loss during temporary network issues.
 

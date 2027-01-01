@@ -2,11 +2,14 @@ use std::time::{Duration, SystemTime};
 
 use cdktr_core::exceptions::GenericError;
 use cdktr_db::DBClient;
+use duckdb::{Connection, ToSql, params_from_iter};
 use log::{debug, warn};
 
 use crate::log_manager::model::LogMessage;
 
-pub async fn read_logs<'a>(
+/// Read logs in `[start, end)`, optionally filtered by workflow / instance.
+/// Runs on the blocking pool with its own DB connection.
+pub async fn read_logs(
     db_client: DBClient,
     start_timestamp_ms: Option<u64>,
     end_timestamp_ms: Option<u64>,
@@ -24,39 +27,61 @@ pub async fn read_logs<'a>(
     let start_timestamp_ms = if let Some(ts) = start_timestamp_ms {
         ts
     } else {
-        end_timestamp_ms - Duration::from_secs(86400).as_millis() as u64 // default to previous 24 hours of end time
+        // default to previous 24 hours of end time
+        end_timestamp_ms.saturating_sub(Duration::from_secs(86400).as_millis() as u64)
     };
-    let mut stmt_str = format!(
-        "SELECT * FROM logstore WHERE timestamp_ms >= {start_timestamp_ms} AND timestamp_ms < {end_timestamp_ms} "
-    );
+    db_client
+        .query_blocking(move |cnxn| {
+            read_logs_on(
+                cnxn,
+                start_timestamp_ms,
+                end_timestamp_ms,
+                workflow_id,
+                workflow_instance_id,
+            )
+        })
+        .await
+}
+
+fn read_logs_on(
+    cnxn: &Connection,
+    start_timestamp_ms: u64,
+    end_timestamp_ms: u64,
+    workflow_id: Option<String>,
+    workflow_instance_id: Option<String>,
+) -> Result<Vec<LogMessage>, GenericError> {
+    let mut stmt_str =
+        "SELECT * FROM logstore WHERE timestamp_ms >= ? AND timestamp_ms < ? ".to_string();
+    let mut params: Vec<Box<dyn ToSql>> =
+        vec![Box::new(start_timestamp_ms), Box::new(end_timestamp_ms)];
     if let Some(wf_id) = workflow_id {
-        stmt_str.push_str(&format!("AND workflow_id = '{wf_id}' "));
+        stmt_str.push_str("AND workflow_id = ? ");
+        params.push(Box::new(wf_id));
     };
     if let Some(wf_ins_id) = workflow_instance_id {
-        stmt_str.push_str(&format!("AND workflow_instance_id = '{wf_ins_id}' "));
+        stmt_str.push_str("AND workflow_instance_id = ? ");
+        params.push(Box::new(wf_ins_id));
     };
     debug!("stmt_str: {}", &stmt_str);
-    let results = {
-        let locked_client = db_client.lock_inner_client().await;
-        let mut stmt = locked_client.prepare(&stmt_str).unwrap();
-        stmt.query_map([], |row| {
+    let mut stmt = cnxn
+        .prepare(&stmt_str)
+        .map_err(|e| GenericError::DBError(e.to_string()))?;
+    let rows = stmt
+        .query_map(params_from_iter(params.iter()), |row| {
             Ok(LogMessage {
-                workflow_id: row.get(0).unwrap(),
-                workflow_name: row.get(1).unwrap(),
-                workflow_instance_id: row.get(2).unwrap(),
-                task_name: row.get(3).unwrap(),
-                task_instance_id: row.get(4).unwrap(),
-                timestamp_ms: row.get(5).unwrap(),
-                level: row.get(6).unwrap(),
-                payload: row.get(7).unwrap(),
+                workflow_id: row.get(0)?,
+                workflow_name: row.get(1)?,
+                workflow_instance_id: row.get(2)?,
+                task_name: row.get(3)?,
+                task_instance_id: row.get(4)?,
+                timestamp_ms: row.get(5)?,
+                level: row.get(6)?,
+                payload: row.get(7)?,
             })
         })
-        .map_err(|e| GenericError::DBError(e.to_string()))?
-        .map(|msg_res| msg_res.map_err(|e| GenericError::DBError(e.to_string())))
-        .collect::<Vec<Result<LogMessage, GenericError>>>()
-    };
+        .map_err(|e| GenericError::DBError(e.to_string()))?;
     let mut msgs = Vec::new();
-    for res in results {
+    for res in rows {
         match res {
             Ok(msg) => msgs.push(msg),
             Err(e) => {

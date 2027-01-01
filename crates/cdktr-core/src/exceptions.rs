@@ -1,6 +1,6 @@
 use std::{fmt, num::ParseIntError};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum ZMQParseError {
     ParseError(String),
     // InvalidMessageType,
@@ -16,7 +16,7 @@ impl ZMQParseError {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum GenericError {
     MissingAgents,
     PrincipalTimeoutError,

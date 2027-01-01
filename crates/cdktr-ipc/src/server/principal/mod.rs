@@ -1,93 +1,65 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-
 use async_trait::async_trait;
-use cdktr_core::{
-    models::AgentMeta,
-    utils::data_structures::{AgentRegistry, AsyncQueue},
-};
+use cdktr_core::exceptions::GenericError;
 use cdktr_db::DBClient;
-use cdktr_workflow::{Workflow, WorkflowStore};
-use chrono::Utc;
+use cdktr_workflow::WorkflowStore;
 
 use cdktr_api::PrincipalAPI;
-use log::{info, trace, warn};
+use log::trace;
 
-use crate::log_manager::read_logs;
-
-use super::traits::Server;
+use super::traits::{Dispatch, Server};
 use cdktr_api::models::ClientResponseMessage;
 
 pub mod helpers;
+pub mod monitor;
+pub mod state;
+
+pub use state::PrincipalState;
 
 pub struct PrincipalServer {
     #[allow(dead_code)]
     instance_id: String,
-    live_agents: AgentRegistry,
-    task_queue: AsyncQueue<Workflow>,
-    workflows: WorkflowStore,
-    db_client: DBClient,
-    /// Maps agent_id to set of workflow_instance_ids currently running on that agent
-    agent_workflows: Arc<tokio::sync::Mutex<HashMap<String, HashSet<String>>>>,
+    state: PrincipalState,
 }
 
 impl PrincipalServer {
-    pub fn new(instance_id: String, workflows: WorkflowStore, db_client: DBClient) -> Self {
-        Self {
+    pub fn new(
+        instance_id: String,
+        workflows: WorkflowStore,
+        db_client: DBClient,
+    ) -> Result<Self, GenericError> {
+        Ok(Self {
             instance_id,
-            live_agents: AgentRegistry::new(),
-            task_queue: AsyncQueue::new(),
-            workflows,
-            db_client,
-            agent_workflows: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        }
+            state: PrincipalState::new(workflows, db_client)?,
+        })
     }
 
     /// Registers the agent with the principal server. If it exists
     /// already then it simply updates with the latest timestamp
     async fn register_agent(&mut self, agent_id: &String) -> (ClientResponseMessage, usize) {
-        let now = Utc::now().timestamp_micros();
-        let update_result = self.live_agents.update_timestamp(agent_id, now).await;
-        match update_result {
-            Ok(_) => (),
-            Err(_e) => {
-                // agent not registered before so add new
-                let agent_meta = AgentMeta::new(agent_id.clone(), now);
-                self.live_agents.push(agent_meta).await
-            }
-        };
+        helpers::touch_agent(&self.state.live_agents, agent_id).await;
         (ClientResponseMessage::Success, 0)
     }
 
-    /// Returns references to the agent tracking structures for heartbeat monitoring
-    pub fn get_agent_tracking(
-        &self,
-    ) -> (
-        AgentRegistry,
-        Arc<tokio::sync::Mutex<HashMap<String, HashSet<String>>>>,
-        DBClient,
-    ) {
-        (
-            self.live_agents.clone(),
-            self.agent_workflows.clone(),
-            self.db_client.clone(),
-        )
+    /// Shared state, for the background monitors
+    pub fn state(&self) -> PrincipalState {
+        self.state.clone()
     }
 }
 
 #[async_trait]
 impl Server<PrincipalAPI> for PrincipalServer {
-    async fn handle_client_message(
-        &mut self,
-        cli_msg: PrincipalAPI,
-    ) -> (ClientResponseMessage, usize) {
-        let result = match cli_msg {
+    /// Everything except log and history queries is answered from memory
+    /// (status records are handed to the status writer), so the server loop is
+    /// never blocked on the database.
+    async fn dispatch(&mut self, cli_msg: PrincipalAPI) -> Dispatch {
+        let state = &self.state;
+        let (response, code) = match cli_msg {
             PrincipalAPI::Ping => (ClientResponseMessage::Pong, 0),
             PrincipalAPI::ListWorkflowStore => {
-                helpers::handle_list_workflows(&self.workflows).await
+                helpers::handle_list_workflows(&state.workflows).await
             }
-            PrincipalAPI::RunTask(task_id) => {
-                helpers::handle_run_task(&task_id, &self.workflows, &mut self.task_queue).await
+            PrincipalAPI::RunTask(task_id, token) => {
+                helpers::handle_run_task(state, &task_id, token).await
             }
             PrincipalAPI::RegisterAgent(agent_id) => self.register_agent(&agent_id).await,
             PrincipalAPI::WorkflowStatusUpdate(
@@ -96,57 +68,10 @@ impl Server<PrincipalAPI> for PrincipalServer {
                 workflow_instance_id,
                 status,
             ) => {
-                // Track agent-to-workflow mapping for heartbeat monitoring
-                let mut agent_wf_map = self.agent_workflows.lock().await;
-                match status {
-                    cdktr_core::models::RunStatus::RUNNING => {
-                        // Add workflow to agent's active set
-                        agent_wf_map
-                            .entry(agent_id.clone())
-                            .or_insert_with(HashSet::new)
-                            .insert(workflow_instance_id.clone());
-
-                        // Increment running tasks counter for this agent
-                        if let Err(e) = self.live_agents.update_running_tasks(&agent_id, true).await
-                        {
-                            warn!(
-                                "Failed to increment running tasks for agent {}: {}",
-                                agent_id,
-                                e.to_string()
-                            );
-                        }
-                    }
-                    cdktr_core::models::RunStatus::COMPLETED
-                    | cdktr_core::models::RunStatus::FAILED
-                    | cdktr_core::models::RunStatus::CRASHED => {
-                        // Remove workflow from agent's active set
-                        if let Some(workflows) = agent_wf_map.get_mut(&agent_id) {
-                            workflows.remove(&workflow_instance_id);
-                            // Clean up empty entries
-                            if workflows.is_empty() {
-                                agent_wf_map.remove(&agent_id);
-                            }
-                        }
-
-                        // Decrement running tasks counter for this agent
-                        if let Err(e) = self
-                            .live_agents
-                            .update_running_tasks(&agent_id, false)
-                            .await
-                        {
-                            warn!(
-                                "Failed to decrement running tasks for agent {}: {}",
-                                agent_id,
-                                e.to_string()
-                            );
-                        }
-                    }
-                    _ => {} // PENDING, WAITING, etc - no tracking needed
-                }
-                drop(agent_wf_map);
-
+                helpers::touch_agent(&state.live_agents, &agent_id).await;
                 helpers::handle_agent_workflow_status_update(
-                    self.db_client.clone(),
+                    state,
+                    agent_id,
                     workflow_id,
                     workflow_instance_id,
                     status,
@@ -154,15 +79,15 @@ impl Server<PrincipalAPI> for PrincipalServer {
                 .await
             }
             PrincipalAPI::TaskStatusUpdate(
-                _agent_id,
+                agent_id,
                 task_id,
                 task_instance_id,
                 workflow_instance_id,
                 status,
             ) => {
-                // TODO do something with agent id
+                helpers::touch_agent(&state.live_agents, &agent_id).await;
                 helpers::handle_agent_task_status_update(
-                    self.db_client.clone(),
+                    state,
                     task_id,
                     task_instance_id,
                     workflow_instance_id,
@@ -171,48 +96,30 @@ impl Server<PrincipalAPI> for PrincipalServer {
                 .await
             }
             PrincipalAPI::FetchWorkflow(agent_id) => {
-                helpers::handle_fetch_task(&mut self.task_queue, agent_id).await
+                helpers::touch_agent(&state.live_agents, &agent_id).await;
+                helpers::handle_fetch_task(state, agent_id).await
             }
             PrincipalAPI::QueryLogs(end_ts, start_ts, wf_id, wf_ins_id, verbose) => {
-                info!("Fetching logs");
-                let logs_result =
-                    read_logs(self.db_client.clone(), start_ts, end_ts, wf_id, wf_ins_id).await;
-                match logs_result {
-                    Ok(logs) => match serde_json::to_string(
-                        &logs
-                            .iter()
-                            .map(|l| if verbose { l.format_full() } else { l.format() })
-                            .collect::<Vec<String>>(),
-                    ) {
-                        Ok(str_result) => {
-                            (ClientResponseMessage::SuccessWithPayload(str_result), 0)
-                        }
-                        Err(e) => (
-                            ClientResponseMessage::ServerError(format!(
-                                "Failed to read logs from db: {}",
-                                e.to_string()
-                            )),
-                            0,
-                        ),
-                    },
-                    Err(e) => (
-                        ClientResponseMessage::ServerError(format!(
-                            "Failed to read logs from db: {}",
-                            e.to_string()
-                        )),
-                        0,
-                    ),
-                }
+                return Dispatch::Deferred(Box::pin(helpers::handle_query_logs(
+                    state.db_client.clone(),
+                    end_ts,
+                    start_ts,
+                    wf_id,
+                    wf_ins_id,
+                    verbose,
+                )));
             }
             PrincipalAPI::GetRecentWorkflowStatuses => {
-                helpers::handle_get_recent_workflow_statuses(self.db_client.clone()).await
+                return Dispatch::Deferred(Box::pin(helpers::handle_get_recent_workflow_statuses(
+                    state.db_client.clone(),
+                )));
             }
             PrincipalAPI::GetRegisteredAgents => {
-                helpers::handle_get_registered_agents(self.live_agents.clone()).await
+                helpers::handle_get_registered_agents(state.live_agents.clone()).await
             }
         };
-        trace!("Returning ({}): {}", result.1, result.0.to_string());
-        result
+        trace!("Returning ({}): {}", code, response.to_string());
+        Dispatch::Ready(response, code)
     }
 }
 
@@ -224,6 +131,7 @@ mod tests {
     use zeromq::ZmqMessage;
 
     use super::*;
+    use cdktr_db::DBClient;
 
     async fn get_workflowstore() -> WorkflowStore {
         WorkflowStore::from_dir("./test_artifacts/workflows")
@@ -266,7 +174,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
         for (zmq_s, assertion_fn, exp_exit_code) in test_params {
             println!("Testing {zmq_s}");
             let zmq_msg = ZmqMessage::from(zmq_s);
@@ -285,11 +194,12 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
         let agent_id = String::from("localhost-4567");
         let (resp, exit_code) = server.register_agent(&agent_id).await;
         {
-            server.live_agents.pop().await.unwrap();
+            server.state.live_agents.pop().await.unwrap();
         }
         assert!(resp == ClientResponseMessage::Success);
         assert!(exit_code == 0)
@@ -301,13 +211,30 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
         let agent_id = String::from("localhost-4567");
         server.register_agent(&agent_id).await;
-        let old_timestamp = { server.live_agents.pop().await.unwrap().get_last_ping_ts() };
+        let old_timestamp = {
+            server
+                .state
+                .live_agents
+                .pop()
+                .await
+                .unwrap()
+                .get_last_ping_ts()
+        };
         sleep(Duration::from_micros(10));
         let (resp, exit_code) = server.register_agent(&agent_id).await;
-        let new_timestamp = { server.live_agents.pop().await.unwrap().get_last_ping_ts() };
+        let new_timestamp = {
+            server
+                .state
+                .live_agents
+                .pop()
+                .await
+                .unwrap()
+                .get_last_ping_ts()
+        };
         assert!(new_timestamp > old_timestamp);
         assert!(resp == ClientResponseMessage::Success);
         assert!(exit_code == 0)
@@ -319,7 +246,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
         let agent_id = "test-agent-001".to_string();
         let workflow_id = "test-workflow".to_string();
@@ -336,13 +264,13 @@ mod tests {
         server.handle_client_message(msg).await;
 
         // Verify workflow is tracked
-        let agent_wf_map = server.agent_workflows.lock().await;
+        let agent_wf_map = server.state.agent_workflows.lock().await;
         assert!(agent_wf_map.contains_key(&agent_id));
         assert!(
             agent_wf_map
                 .get(&agent_id)
                 .unwrap()
-                .contains(&workflow_instance_id)
+                .contains_key(&workflow_instance_id)
         );
     }
 
@@ -352,7 +280,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
         let agent_id = "test-agent-001".to_string();
         let workflow_id = "test-workflow".to_string();
@@ -369,7 +298,7 @@ mod tests {
         }
 
         // Verify all workflows are tracked
-        let agent_wf_map = server.agent_workflows.lock().await;
+        let agent_wf_map = server.state.agent_workflows.lock().await;
         assert_eq!(agent_wf_map.get(&agent_id).unwrap().len(), 3);
     }
 
@@ -379,7 +308,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
         let agent_id = "test-agent-001".to_string();
         let workflow_id = "test-workflow".to_string();
@@ -404,7 +334,7 @@ mod tests {
         server.handle_client_message(msg_completed).await;
 
         // Verify workflow is removed and agent entry is cleaned up
-        let agent_wf_map = server.agent_workflows.lock().await;
+        let agent_wf_map = server.state.agent_workflows.lock().await;
         assert!(!agent_wf_map.contains_key(&agent_id));
     }
 
@@ -414,7 +344,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
         let agent_id = "test-agent-001".to_string();
         let workflow_id = "test-workflow".to_string();
@@ -439,7 +370,7 @@ mod tests {
         server.handle_client_message(msg_failed).await;
 
         // Verify workflow is removed
-        let agent_wf_map = server.agent_workflows.lock().await;
+        let agent_wf_map = server.state.agent_workflows.lock().await;
         assert!(!agent_wf_map.contains_key(&agent_id));
     }
 
@@ -449,7 +380,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
         let agent_id = "test-agent-001".to_string();
         let workflow_id = "test-workflow".to_string();
@@ -475,30 +407,29 @@ mod tests {
         server.handle_client_message(msg_completed).await;
 
         // Verify agent still exists with one workflow
-        let agent_wf_map = server.agent_workflows.lock().await;
+        let agent_wf_map = server.state.agent_workflows.lock().await;
         assert!(agent_wf_map.contains_key(&agent_id));
         assert_eq!(agent_wf_map.get(&agent_id).unwrap().len(), 1);
         assert!(
             agent_wf_map
                 .get(&agent_id)
                 .unwrap()
-                .contains("test-instance-002")
+                .contains_key("test-instance-002")
         );
     }
 
     #[tokio::test]
-    async fn test_get_agent_tracking_returns_correct_structures() {
+    async fn test_state_starts_empty() {
         let server = PrincipalServer::new(
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
-        let (_live_agents, agent_workflows, _db_client) = server.get_agent_tracking();
-
-        // Verify we can access the returned structures
+        let state = server.state();
         tokio::spawn(async move {
-            let map = agent_workflows.lock().await;
+            let map = state.agent_workflows.lock().await;
             assert_eq!(map.len(), 0); // Initially empty
         })
         .await
@@ -511,7 +442,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
         let (response, exit_code) = server
             .handle_client_message(PrincipalAPI::GetRegisteredAgents)
@@ -534,7 +466,8 @@ mod tests {
             "fake_ins".to_string(),
             get_workflowstore().await,
             DBClient::new(None).unwrap(),
-        );
+        )
+        .unwrap();
 
         // Register two agents
         let agent1_id = "agent-test-001".to_string();

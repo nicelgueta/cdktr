@@ -1,18 +1,41 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 use cdktr_api::models::{AgentInfo, ClientResponseMessage, TaskStatusUpdate, WorkflowStatusUpdate};
 use cdktr_core::{
-    exceptions::GenericError,
-    models::RunStatus,
-    utils::data_structures::{AgentRegistry, AsyncQueue},
+    exceptions::GenericError, get_cdktr_setting, models::AgentMeta, models::RunStatus,
+    utils::data_structures::AgentRegistry,
 };
 use cdktr_db::DBClient;
-use cdktr_workflow::{Workflow, WorkflowStore};
+use cdktr_workflow::WorkflowStore;
+use chrono::Utc;
 /// API module to provide all of the principal message handling
 /// utilities
 ///
-use log::{info, trace};
+use log::{info, trace, warn};
+
+use super::state::{PrincipalState, StatusRecord};
+use crate::log_manager::read_logs;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Any message from an agent counts as a sign of life: refresh its heartbeat
+/// timestamp, registering it if the principal doesn't know it (e.g. after a
+/// principal restart or after the agent was timed out).
+pub async fn touch_agent(live_agents: &AgentRegistry, agent_id: &str) {
+    let now = Utc::now().timestamp_micros();
+    if live_agents.update_timestamp(agent_id, now).await.is_err() {
+        let mut live_agents = live_agents.clone();
+        live_agents
+            .push(AgentMeta::new(agent_id.to_string(), now))
+            .await
+    }
+}
 
 pub async fn handle_list_workflows(workflows: &WorkflowStore) -> (ClientResponseMessage, usize) {
     (
@@ -22,7 +45,7 @@ pub async fn handle_list_workflows(workflows: &WorkflowStore) -> (ClientResponse
 }
 
 pub async fn handle_agent_task_status_update(
-    db_client: DBClient,
+    state: &PrincipalState,
     task_id: String,
     task_instance_id: String,
     workflow_instance_id: String,
@@ -33,118 +56,177 @@ pub async fn handle_agent_task_status_update(
         task_instance_id,
         workflow_instance_id,
         status.to_string(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64,
+        now_ms(),
     );
-    let batch = vec![item];
-    match db_client.batch_load("task_run_status", batch).await {
+    match state.status_writer.write(StatusRecord::Task(item)).await {
         Ok(()) => (ClientResponseMessage::Success, 0),
         Err(e) => (
-            ClientResponseMessage::ServerError(format!("Failed to update task statuses: {:?}", e)),
+            ClientResponseMessage::ServerError(format!("Failed to update task status: {e}")),
             0,
         ),
     }
 }
 
+/// Track which workflows are running where (for crash detection), release the
+/// fetch lease once the agent confirms it is running, and record the status.
 pub async fn handle_agent_workflow_status_update(
-    db_client: DBClient,
+    state: &PrincipalState,
+    agent_id: String,
     workflow_id: String,
     workflow_instance_id: String,
     status: RunStatus,
 ) -> (ClientResponseMessage, usize) {
+    let running_delta = match status {
+        RunStatus::RUNNING => {
+            state.release_lease(&agent_id, &workflow_id);
+            state
+                .agent_workflows
+                .lock()
+                .await
+                .entry(agent_id.clone())
+                .or_default()
+                .insert(workflow_instance_id.clone(), workflow_id.clone());
+            Some(true)
+        }
+        RunStatus::COMPLETED | RunStatus::FAILED | RunStatus::CRASHED => {
+            if !matches!(status, RunStatus::CRASHED) {
+                state.reset_crash_requeues(&workflow_id);
+            }
+            // in case the RUNNING update never arrived
+            state.release_lease(&agent_id, &workflow_id);
+            let mut agent_wf_map = state.agent_workflows.lock().await;
+            if let Some(workflows) = agent_wf_map.get_mut(&agent_id) {
+                workflows.remove(&workflow_instance_id);
+                if workflows.is_empty() {
+                    agent_wf_map.remove(&agent_id);
+                }
+            }
+            Some(false)
+        }
+        _ => None, // PENDING, WAITING, etc - no tracking needed
+    };
+    // the agent_workflows lock is released before touching the registry
+    if let Some(up) = running_delta {
+        let mut live_agents = state.live_agents.clone();
+        if let Err(e) = live_agents.update_running_tasks(&agent_id, up).await {
+            warn!(
+                "Failed to update running tasks for agent {}: {}",
+                agent_id,
+                e.to_string()
+            );
+        }
+    }
+
     let item = WorkflowStatusUpdate::new(
         workflow_id,
         workflow_instance_id,
         status.to_string(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64,
+        now_ms(),
     );
-    let batch = vec![item];
-    match db_client.batch_load("workflow_run_status", batch).await {
+    match state
+        .status_writer
+        .write(StatusRecord::Workflow(item))
+        .await
+    {
         Ok(()) => (ClientResponseMessage::Success, 0),
         Err(e) => (
-            ClientResponseMessage::ServerError(format!(
-                "Failed to update workflow statuses: {:?}",
-                e
-            )),
+            ClientResponseMessage::ServerError(format!("Failed to update workflow status: {e}")),
             0,
         ),
     }
 }
 
-/// handler to get the latest status updates for the 10 most recent workflows
-pub async fn handle_get_recent_workflow_statuses(
-    db_client: DBClient,
-) -> (ClientResponseMessage, usize) {
-    // Query to get the latest status for each workflow, limited to 10 most recent
-    // Using a window function to get the latest record per object_id
-    let query = "
-        WITH ranked_statuses AS (
-            SELECT
-                workflow_id,
-                workflow_instance_id,
-                status,
-                timestamp_ms,
-                ROW_NUMBER() OVER (PARTITION BY workflow_id ORDER BY timestamp_ms DESC) as rn
-            FROM workflow_run_status
-        )
+const RECENT_STATUSES_QUERY: &str = "
+    WITH ranked_statuses AS (
         SELECT
             workflow_id,
             workflow_instance_id,
-            CAST(status AS VARCHAR) as status,
-            timestamp_ms
-        FROM ranked_statuses
-        WHERE rn = 1
-        ORDER BY timestamp_ms DESC
-        LIMIT 10
-    ";
+            status,
+            timestamp_ms,
+            ROW_NUMBER() OVER (PARTITION BY workflow_id ORDER BY timestamp_ms DESC) as rn
+        FROM workflow_run_status
+    )
+    SELECT
+        workflow_id,
+        workflow_instance_id,
+        CAST(status AS VARCHAR) as status,
+        timestamp_ms
+    FROM ranked_statuses
+    WHERE rn = 1
+    ORDER BY timestamp_ms DESC
+    LIMIT 10
+";
 
-    let result = {
-        let locked_client = db_client.lock_inner_client().await;
-        let mut stmt = match locked_client.prepare(query) {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    ClientResponseMessage::ServerError(format!("Failed to prepare query: {:?}", e)),
-                    0,
-                );
-            }
-        };
-
-        stmt.query_map([], |row| {
-            Ok(WorkflowStatusUpdate::new(
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-            ))
-        })
-        .map_err(|e| GenericError::DBError(e.to_string()))
-        .and_then(|rows| {
+/// handler to get the latest status updates for the 10 most recent workflows.
+/// Runs on the blocking pool with its own connection.
+pub async fn handle_get_recent_workflow_statuses(db_client: DBClient) -> ClientResponseMessage {
+    let result = db_client
+        .query_blocking(|cnxn| {
+            let mut stmt = cnxn
+                .prepare(RECENT_STATUSES_QUERY)
+                .map_err(|e| GenericError::DBError(format!("Failed to prepare query: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(WorkflowStatusUpdate::new(
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })
+                .map_err(|e| GenericError::DBError(e.to_string()))?;
             rows.map(|r| r.map_err(|e| GenericError::DBError(e.to_string())))
                 .collect::<Result<Vec<WorkflowStatusUpdate>, GenericError>>()
         })
-    };
+        .await;
 
     match result {
         Ok(status_updates) => match serde_json::to_string(&status_updates) {
-            Ok(json) => (ClientResponseMessage::SuccessWithPayload(json), 0),
-            Err(e) => (
-                ClientResponseMessage::ServerError(format!(
-                    "Failed to serialize status updates: {:?}",
-                    e
-                )),
-                0,
-            ),
+            Ok(json) => ClientResponseMessage::SuccessWithPayload(json),
+            Err(e) => ClientResponseMessage::ServerError(format!(
+                "Failed to serialize status updates: {:?}",
+                e
+            )),
         },
-        Err(e) => (
-            ClientResponseMessage::ServerError(format!("Database query failed: {:?}", e)),
-            0,
-        ),
+        Err(e) => ClientResponseMessage::ServerError(format!("Database query failed: {:?}", e)),
+    }
+}
+
+/// Handler for log queries. Runs on the blocking pool with its own connection.
+pub async fn handle_query_logs(
+    db_client: DBClient,
+    end_ts: Option<u64>,
+    start_ts: Option<u64>,
+    workflow_id: Option<String>,
+    workflow_instance_id: Option<String>,
+    verbose: bool,
+) -> ClientResponseMessage {
+    info!("Fetching logs");
+    match read_logs(
+        db_client,
+        start_ts,
+        end_ts,
+        workflow_id,
+        workflow_instance_id,
+    )
+    .await
+    {
+        Ok(logs) => match serde_json::to_string(
+            &logs
+                .iter()
+                .map(|l| if verbose { l.format_full() } else { l.format() })
+                .collect::<Vec<String>>(),
+        ) {
+            Ok(str_result) => ClientResponseMessage::SuccessWithPayload(str_result),
+            Err(e) => ClientResponseMessage::ServerError(format!(
+                "Failed to read logs from db: {}",
+                e.to_string()
+            )),
+        },
+        Err(e) => ClientResponseMessage::ServerError(format!(
+            "Failed to read logs from db: {}",
+            e.to_string()
+        )),
     }
 }
 
@@ -174,150 +256,136 @@ pub async fn handle_get_registered_agents(
     }
 }
 
-/// handler for the principal to place a workflow task on the queue ready for pick-up by a worker
+/// handler for the principal to place a workflow task on the queue ready for pick-up by a worker.
+/// A request carrying a token that was already accepted is acknowledged without queueing again.
 pub async fn handle_run_task(
+    state: &PrincipalState,
     workflow_id: &str,
-    workflows: &WorkflowStore,
-    queue: &mut AsyncQueue<Workflow>,
+    request_token: Option<String>,
 ) -> (ClientResponseMessage, usize) {
-    let task_id = workflow_id.to_string();
-    let wf_res = workflows.get(&workflow_id).await;
-    if let Some(wf) = wf_res {
+    if let Some(token) = &request_token {
+        if state.is_duplicate_run(token) {
+            info!("Ignoring duplicate RunTask for {workflow_id} (request {token})");
+            return (ClientResponseMessage::Success, 0);
+        }
+    }
+    if let Some(wf) = state.workflows.get(workflow_id).await {
         info!("Staging task -> {}", &workflow_id);
+        let mut queue = state.task_queue.clone();
         queue.put(wf).await;
+        if let Some(token) = request_token {
+            state.remember_run(token);
+        }
         info!("Current task queue size: {}", queue.size().await);
         (ClientResponseMessage::Success, 0)
     } else {
-        info!("No workflow found with id {}. Cannot stage task", task_id);
+        info!(
+            "No workflow found with id {}. Cannot stage task",
+            workflow_id
+        );
         (
-            ClientResponseMessage::ClientError(format!("No workflow exists with id {}", task_id)),
+            ClientResponseMessage::ClientError(format!(
+                "No workflow exists with id {}",
+                workflow_id
+            )),
             0,
         )
     }
 }
 
+/// Hand the next queued workflow to `agent_id`. The workflow stays leased to
+/// the agent until it reports RUNNING; if it doesn't in time (e.g. this reply
+/// was lost), the lease monitor puts the workflow back on the queue.
 pub async fn handle_fetch_task(
-    task_queue: &mut AsyncQueue<Workflow>,
+    state: &PrincipalState,
     agent_id: String,
 ) -> (ClientResponseMessage, usize) {
     // TODO: do something with the agent ID like this agent is allowed to
     // process this type of task
-    let task_res = task_queue.get().await;
-    if let Some(task) = task_res {
+    let mut queue = state.task_queue.clone();
+    if let Some(task) = queue.get().await {
         info!(
             "Agent {agent_id} requested workflow | Sending workflow -> {}",
             task.name(),
         );
-        info!("Current task queue size: {}", task_queue.size().await);
-        (
-            ClientResponseMessage::SuccessWithPayload(task.to_string()),
-            0,
-        )
+        info!("Current task queue size: {}", queue.size().await);
+        let payload = task.to_string();
+        state.add_lease(task, agent_id);
+        (ClientResponseMessage::SuccessWithPayload(payload), 0)
     } else {
         trace!("No task found - sending empty success to client");
         (ClientResponseMessage::Success, 0)
     }
 }
 
-/// Helper function to batch update workflows to CRASHED status when agent dies
-pub async fn mark_workflows_as_crashed(
-    db_client: DBClient,
-    workflow_instance_ids: HashSet<String>,
-) -> Result<(), GenericError> {
-    if workflow_instance_ids.is_empty() {
-        return Ok(());
-    }
-
-    let timestamp_ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-
-    // We need to insert new status records for each workflow instance
-    // Since we don't have the workflow_id readily available, we'll query it first
-    // For each workflow_instance_id, find the latest workflow_id from existing records
-
-    for wf_instance_id in workflow_instance_ids {
-        // Query to get the workflow_id for this instance
-        let query = format!(
-            "SELECT workflow_id FROM workflow_run_status
-             WHERE workflow_instance_id = '{}'
-             LIMIT 1",
-            wf_instance_id
+/// Mark workflows as CRASHED and, if enabled, put them back on the task queue
+/// (at most `CDKTR_MAX_CRASH_REQUEUES` times in a row per workflow).
+/// `running` maps workflow_instance_id -> workflow_id.
+pub async fn crash_workflows(state: &PrincipalState, running: HashMap<String, String>) {
+    let requeue = get_cdktr_setting!(CDKTR_REQUEUE_CRASHED_WORKFLOWS, usize) != 0;
+    let max_requeues = get_cdktr_setting!(CDKTR_MAX_CRASH_REQUEUES, usize);
+    let timestamp_ms = now_ms();
+    for (wf_instance_id, workflow_id) in running {
+        let item = WorkflowStatusUpdate::new(
+            workflow_id.clone(),
+            wf_instance_id.clone(),
+            RunStatus::CRASHED.to_string(),
+            timestamp_ms,
         );
-
-        let workflow_id: Option<String> = {
-            let lock = db_client.lock_inner_client().await;
-            let mut stmt = lock
-                .prepare(&query)
-                .map_err(|e| GenericError::DBError(e.to_string()))?;
-
-            let result: Option<String> = stmt.query_row([], |row| row.get(0)).ok();
-            drop(stmt);
-            drop(lock);
-            result
-        };
-
-        if let Some(wf_id) = workflow_id {
-            let item = WorkflowStatusUpdate::new(
-                wf_id,
-                wf_instance_id.clone(),
-                RunStatus::CRASHED.to_string(),
-                timestamp_ms,
-            );
-            let batch = vec![item.clone()];
-
-            match db_client.batch_load("workflow_run_status", batch).await {
-                Ok(()) => {}
-                Err(_failed_batch) => {
-                    log::error!(
-                        "Failed to mark workflow instance {} as CRASHED",
-                        wf_instance_id
-                    );
-                    // Continue processing other workflows even if one fails
+        if let Err(e) = state
+            .status_writer
+            .write(StatusRecord::Workflow(item))
+            .await
+        {
+            log::error!("Failed to mark workflow instance {wf_instance_id} as CRASHED: {e}");
+        }
+        if requeue {
+            match state.workflows.find(&workflow_id).await {
+                Some(_) if !state.try_crash_requeue(&workflow_id, max_requeues) => warn!(
+                    "Not re-queueing crashed workflow {workflow_id}: already re-queued {max_requeues} times in a row"
+                ),
+                Some(wf) => {
+                    state.task_queue.clone().put_front(wf).await;
+                    info!("Re-queued crashed workflow {workflow_id} (was {wf_instance_id})");
                 }
+                None => warn!(
+                    "Cannot re-queue crashed workflow {workflow_id}: no longer in the workflow store"
+                ),
             }
-        } else {
-            log::warn!("Could not find workflow_id for instance {}", wf_instance_id);
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-
-    use cdktr_core::utils::data_structures::AsyncQueue;
-
     use super::*;
+    use cdktr_core::models::RunStatus;
 
-    #[test]
-    fn test_handle_list_tasks_1_in_db() {
-        // TODO
-    }
-
-    #[tokio::test]
-    async fn test_handle_run_task() {
-        // TODO
+    pub(crate) async fn test_state() -> PrincipalState {
+        PrincipalState::new(
+            WorkflowStore::from_dir("./test_artifacts/workflows")
+                .await
+                .unwrap(),
+            DBClient::new(None).unwrap(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn test_fetch_task_no_tasks() {
-        let mut task_queue: AsyncQueue<Workflow> = AsyncQueue::new();
-        assert_eq!(task_queue.size().await, 0);
+        let state = test_state().await;
+        assert_eq!(state.task_queue.size().await, 0);
 
-        let (cli_msg, code) = handle_fetch_task(&mut task_queue, "1234".to_string()).await;
+        let (cli_msg, code) = handle_fetch_task(&state, "1234".to_string()).await;
 
-        assert_eq!(task_queue.size().await, 0);
+        assert_eq!(state.task_queue.size().await, 0);
         assert_eq!(cli_msg, ClientResponseMessage::Success);
         assert_eq!(code, 0);
+        assert!(state.leases.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn test_get_recent_workflow_statuses() {
-        use cdktr_core::models::RunStatus;
-
         let db_client = DBClient::new(None).unwrap();
 
         // Insert multiple workflow status updates
@@ -348,9 +416,8 @@ mod tests {
             .expect("Failed to insert status updates");
 
         // Test retrieving recent statuses
-        let (response, code) = handle_get_recent_workflow_statuses(db_client.clone()).await;
+        let response = handle_get_recent_workflow_statuses(db_client.clone()).await;
 
-        assert_eq!(code, 0);
         match response {
             ClientResponseMessage::SuccessWithPayload(payload) => {
                 let retrieved: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
@@ -382,9 +449,8 @@ mod tests {
     async fn test_get_recent_workflow_statuses_no_results() {
         let db_client = DBClient::new(None).unwrap();
 
-        let (response, code) = handle_get_recent_workflow_statuses(db_client).await;
+        let response = handle_get_recent_workflow_statuses(db_client).await;
 
-        assert_eq!(code, 0);
         match response {
             ClientResponseMessage::SuccessWithPayload(payload) => {
                 let retrieved: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
@@ -394,24 +460,51 @@ mod tests {
         }
     }
 
+    /// Status updates reach the database through the status writer.
     #[tokio::test]
-    async fn test_mark_workflows_as_crashed_empty_set() {
-        let db_client = DBClient::new(None).unwrap();
-        let empty_set = HashSet::new();
-
-        let result = mark_workflows_as_crashed(db_client, empty_set).await;
-        assert!(result.is_ok());
+    async fn test_status_update_is_persisted() {
+        let state = test_state().await;
+        handle_agent_workflow_status_update(
+            &state,
+            "agent".to_string(),
+            "wf".to_string(),
+            "inst".to_string(),
+            RunStatus::RUNNING,
+        )
+        .await;
+        state.status_writer.sync().await.unwrap();
+        match handle_get_recent_workflow_statuses(state.db_client.clone()).await {
+            ClientResponseMessage::SuccessWithPayload(payload) => {
+                let rows: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].workflow_instance_id(), "inst");
+            }
+            other => panic!("unexpected {:?}", other),
+        }
     }
 
     #[tokio::test]
-    async fn test_mark_workflows_as_crashed_nonexistent_workflow() {
-        let db_client = DBClient::new(None).unwrap();
+    async fn test_crash_workflows_empty() {
+        let state = test_state().await;
+        crash_workflows(&state, HashMap::new()).await;
+        assert_eq!(state.task_queue.size().await, 0);
+    }
 
-        let mut workflow_set = HashSet::new();
-        workflow_set.insert("nonexistent-instance".to_string());
-
-        // Should not error even if workflow doesn't exist
-        let result = mark_workflows_as_crashed(db_client, workflow_set).await;
-        assert!(result.is_ok());
+    #[tokio::test]
+    async fn test_crash_workflows_unknown_workflow_is_not_requeued() {
+        let state = test_state().await;
+        let mut running = HashMap::new();
+        running.insert("inst-1".to_string(), "not-in-store".to_string());
+        crash_workflows(&state, running).await;
+        state.status_writer.sync().await.unwrap();
+        assert_eq!(state.task_queue.size().await, 0);
+        // still recorded as crashed
+        match handle_get_recent_workflow_statuses(state.db_client.clone()).await {
+            ClientResponseMessage::SuccessWithPayload(payload) => {
+                let rows: Vec<WorkflowStatusUpdate> = serde_json::from_str(&payload).unwrap();
+                assert_eq!(rows[0].status(), &RunStatus::CRASHED.to_string());
+            }
+            other => panic!("unexpected {:?}", other),
+        }
     }
 }

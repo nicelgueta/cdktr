@@ -1,9 +1,10 @@
+use cdktr_core::exceptions::GenericError;
 use cdktr_core::{get_cdktr_setting, utils};
 use cdktr_ipc::instance::{start_agent, start_principal};
 use cdktr_tui::tui_main;
 use clap::Parser;
 use dotenv::dotenv;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use models::InstanceType;
 use std::env;
 use std::path::Path;
@@ -115,7 +116,10 @@ async fn main() {
     _main(cli_instance).await;
 }
 
-async fn _start_agent(instance_id: String, max_concurrent_workflows: Option<usize>) {
+async fn _start_agent(
+    instance_id: String,
+    max_concurrent_workflows: Option<usize>,
+) -> Result<(), GenericError> {
     info!("Starting AGENT instance: {}", &instance_id);
     let max_concurrent_workflows =
         max_concurrent_workflows.unwrap_or(get_cdktr_setting!(CDKTR_AGENT_MAX_CONCURRENCY, usize));
@@ -132,12 +136,12 @@ async fn _main(cli_instance: CdktrCli) {
             let instance_type = &args.instance_type;
             match instance_type {
                 InstanceType::AGENT => {
-                    let instance_id = format!(
-                        "{}/AG{}",
-                        utils::get_instance_id(),
-                        args.suffix.unwrap_or(String::new())
-                    );
-                    _start_agent(instance_id, args.max_concurrent_workflows).await;
+                    let instance_id = utils::get_agent_id(args.suffix.as_deref());
+                    // a standalone agent has nothing left to do if its loop fails
+                    if let Err(e) = _start_agent(instance_id, args.max_concurrent_workflows).await {
+                        error!("Agent stopped: {}", e);
+                        std::process::exit(1);
+                    }
                 }
 
                 InstanceType::PRINCIPAL => {
@@ -146,13 +150,14 @@ async fn _main(cli_instance: CdktrCli) {
                     let no_scheduler = args.no_scheduler;
                     if args.with_agent {
                         info!("Starting AGENT alongside PRINCIPAL");
-                        let ag_instance_id = format!(
-                            "{}/AG{}",
-                            utils::get_instance_id(),
-                            args.suffix.unwrap_or(String::new())
-                        );
+                        let ag_instance_id = utils::get_agent_id(args.suffix.as_deref());
+                        // the co-located agent stopping must not take the principal down
                         tokio::spawn(async move {
-                            _start_agent(ag_instance_id, args.max_concurrent_workflows).await
+                            if let Err(e) =
+                                _start_agent(ag_instance_id, args.max_concurrent_workflows).await
+                            {
+                                error!("Co-located agent stopped (principal keeps running): {}", e);
+                            }
                         });
                     }
                     if let Err(e) =

@@ -1,4 +1,4 @@
-use cdktr_core::exceptions::GenericError;
+use cdktr_core::{exceptions::GenericError, zmq_helpers::PrincipalConnection};
 use log::info;
 
 use crate::traits::EventListener;
@@ -6,9 +6,9 @@ use crate::traits::EventListener;
 mod scheduler;
 mod traits;
 
-/// Spawns the Scheduler in a separate coroutine
-pub async fn start_scheduler() -> Result<(), GenericError> {
-    let mut scheduler = scheduler::Scheduler::new().await?;
+/// Runs the Scheduler, talking to the principal through `connection`
+pub async fn start_scheduler(connection: PrincipalConnection) -> Result<(), GenericError> {
+    let mut scheduler = scheduler::Scheduler::new(connection).await?;
     info!("Starting scheduler");
     scheduler.spawn_refresh_loop().await;
     scheduler.start_listening().await?;

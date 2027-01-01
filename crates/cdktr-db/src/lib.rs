@@ -80,12 +80,51 @@ macro_rules! impl_dbrecordbatch {
     };
 }
 
-/// Thread-safe db client mutex to be shared across a cdktr principal
-/// application instance. All processes and coroutines should use
-/// the same connection to follow duckdb's single process read/write rule.
+/// Append a batch of records to `table_name` on the given connection.
+/// Returns the input batch as the Err variant so the caller can retry it.
+pub fn append_batch<T, V: DBRecordBatch<T>>(
+    cnxn: &Connection,
+    table_name: &str,
+    batch: V,
+) -> Result<(), V> {
+    let mut app = match cnxn.appender(table_name) {
+        Ok(app) => app,
+        Err(e) => {
+            warn!("Unable to create appender for table {table_name}: {e}");
+            return Err(batch);
+        }
+    };
+    let rb = match batch.to_record_batch() {
+        Ok(bt) => bt,
+        Err(e) => {
+            warn!(
+                "Could not create record batch from records - aborting insert. Orig error: {}",
+                e.to_string()
+            );
+            return Err(batch);
+        }
+    };
+    if let Err(e) = app.append_record_batch(rb).and_then(|_| app.flush()) {
+        warn!(
+            "Failed to insert record batch into database. Orig error: {}",
+            e.to_string()
+        );
+        return Err(batch);
+    }
+    Ok(())
+}
+
+/// Thread-safe db client shared across a cdktr principal application instance.
+///
+/// Holds one primary connection behind an async mutex, plus a template
+/// connection used to open further connections to the same database (DuckDB
+/// allows many connections within one process). Long-running reads should use
+/// [`DBClient::query_blocking`], which runs on the blocking thread pool with its
+/// own connection and so never holds up async tasks or other DB users.
 #[derive(Clone)]
 pub struct DBClient {
     cnxn: Arc<Mutex<Connection>>,
+    template: Arc<std::sync::Mutex<Connection>>,
 }
 
 impl DBClient {
@@ -100,9 +139,37 @@ impl DBClient {
         };
         // idempotently run any new ddl
         gen_ddl(&inner_cnxn)?;
+        let template = inner_cnxn
+            .try_clone()
+            .map_err(|e| GenericError::DBError(e.to_string()))?;
         Ok(Self {
             cnxn: Arc::new(Mutex::new(inner_cnxn)),
+            template: Arc::new(std::sync::Mutex::new(template)),
         })
+    }
+
+    /// Open a new connection to the same database.
+    pub fn new_connection(&self) -> Result<Connection, GenericError> {
+        self.template
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_clone()
+            .map_err(|e| GenericError::DBError(e.to_string()))
+    }
+
+    /// Run `f` against a fresh connection on the blocking thread pool.
+    pub async fn query_blocking<T, F>(&self, f: F) -> Result<T, GenericError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, GenericError> + Send + 'static,
+    {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let cnxn = db.new_connection()?;
+            f(&cnxn)
+        })
+        .await
+        .map_err(|e| GenericError::RuntimeError(format!("DB query task failed: {e}")))?
     }
 
     pub async fn execute<P: Params>(&self, q: &str, params: P) -> Result<usize, GenericError> {
@@ -119,29 +186,7 @@ impl DBClient {
         batch: V,
     ) -> Result<(), V> {
         let lock = self.cnxn.lock().await;
-        let mut app: duckdb::Appender<'_> = lock
-            .appender(table_name)
-            .expect("Unable to create appender to db - todo: handle");
-        let rb = match batch.to_record_batch() {
-            Ok(bt) => bt,
-            Err(e) => {
-                warn!(
-                    "Could not create record batch from records - aborting insert. Orig error: {}",
-                    e.to_string()
-                );
-                return Err(batch);
-            }
-        };
-        match app.append_record_batch(rb) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                warn!(
-                    "Failed to insert record batch into database. Orig error: {}",
-                    e.to_string()
-                );
-                Err(batch)
-            }
-        }
+        append_batch(&lock, table_name, batch)
     }
 
     pub async fn lock_inner_client(&self) -> MutexGuard<'_, Connection> {
@@ -165,5 +210,25 @@ mod tests {
     async fn test_get_db_client_in_memory() {
         let cli = DBClient::new(None).unwrap();
         assert!(cli.execute("select 1", params![]).await.is_ok());
+    }
+
+    /// Writes on the primary connection are visible to cloned connections.
+    #[tokio::test]
+    async fn test_query_blocking_sees_primary_writes() {
+        let cli = DBClient::new(None).unwrap();
+        cli.execute("CREATE TABLE t (x INTEGER)", params![])
+            .await
+            .unwrap();
+        cli.execute("INSERT INTO t VALUES (1), (2)", params![])
+            .await
+            .unwrap();
+        let n: i64 = cli
+            .query_blocking(|c| {
+                c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                    .map_err(|e| GenericError::DBError(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
     }
 }

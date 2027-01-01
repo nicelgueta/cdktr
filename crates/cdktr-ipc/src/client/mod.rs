@@ -11,15 +11,16 @@ use std::time::Duration;
 use tokio::time::sleep;
 use zeromq::ZmqMessage;
 
-/// A cloneable handle to the principal server, backed by a persistent DEALER socket.
+/// A cloneable handle to the principal server, backed by persistent DEALER sockets.
 ///
-/// Unlike the previous implementation that created a new REQ socket per call,
-/// PrincipalClient owns one long-lived `PrincipalConnection` actor that multiplexes
-/// all requests over a single DEALER socket, eliminating file-descriptor leaks.
+/// Requests are multiplexed (many in flight at once) over one long-lived
+/// `PrincipalConnection`. Heartbeats use a second connection of their own so
+/// they are never queued behind other traffic.
 #[derive(Clone)]
 pub struct PrincipalClient {
     instance_id: String,
     connection: PrincipalConnection,
+    heartbeat_connection: PrincipalConnection,
 }
 
 impl PrincipalClient {
@@ -29,6 +30,7 @@ impl PrincipalClient {
         Self {
             instance_id,
             connection: PrincipalConnection::new(&host, port),
+            heartbeat_connection: PrincipalConnection::new(&host, port),
         }
     }
 
@@ -49,7 +51,11 @@ impl PrincipalClient {
                     }
                     return Ok(reply);
                 }
-                Err(GenericError::ZMQTimeoutError) | Err(GenericError::PrincipalTimeoutError) => {
+                // timeouts and transport errors (e.g. the principal restarted
+                // and the socket was reset) are worth retrying
+                Err(GenericError::ZMQTimeoutError)
+                | Err(GenericError::PrincipalTimeoutError)
+                | Err(GenericError::ZMQError(_)) => {
                     attempts += 1;
                     if attempts >= max_attempts {
                         warn!(
@@ -89,9 +95,14 @@ impl PrincipalClient {
     }
 
     /// Send a heartbeat to keep this agent registered with the principal.
+    ///
+    /// One attempt only, bounded by the request timeout: heartbeats are sent
+    /// every few seconds, so retrying one would only delay the next. With the
+    /// default 5s interval and 3s timeout, several attempts fit inside the
+    /// principal's 30s heartbeat timeout.
     pub async fn send_heartbeat(&self) -> Result<(), GenericError> {
         let msg: ZmqMessage = PrincipalAPI::RegisterAgent(self.instance_id.clone()).into();
-        match self.request_with_retry(msg).await {
+        match self.heartbeat_connection.request(msg).await {
             Ok(reply) => match ClientResponseMessage::from(reply) {
                 ClientResponseMessage::Success => {
                     debug!("Heartbeat sent successfully");

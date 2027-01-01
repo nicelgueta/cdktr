@@ -1,47 +1,63 @@
 use std::time::Duration;
 
 use crate::log_manager::model::LogMessage;
-use cdktr_core::{
-    exceptions::{GenericError, cdktr_result},
-    get_cdktr_setting,
-    utils::data_structures::AsyncQueue,
-    zmq_helpers::{get_server_tcp_uri, get_zmq_sub},
-};
 use cdktr_db::DBClient;
 use log::{info, warn};
-use tokio::time::{Instant, sleep_until};
-use zeromq::SocketRecv;
+use tokio::sync::mpsc;
+use tokio::time::{MissedTickBehavior, interval};
 
 // write logs to the database every 30 seconds
 static CACHE_PERSISTENCE_INTERVAL_MS: u64 = 30_000;
 
-pub async fn start_listener(mut logs_queue: AsyncQueue<LogMessage>) -> Result<(), GenericError> {
-    let mut logs_sub_socket = get_zmq_sub(
-        &get_server_tcp_uri(
-            get_cdktr_setting!(CDKTR_PRINCIPAL_HOST).as_str(),
-            get_cdktr_setting!(CDKTR_LOGS_PUBLISHING_PORT, usize),
-        ),
-        "",
+/// Capacity of the channel from the log manager to the persister. When full,
+/// the log manager waits rather than dropping log lines.
+pub const PERSIST_CHANNEL_CAPACITY: usize = 10_000;
+
+/// Buffer log messages received from the log manager and write them to the
+/// database every `CACHE_PERSISTENCE_INTERVAL_MS`. A batch that fails to write
+/// is kept, in order, ahead of newer messages for the next attempt. Flushes
+/// what it has when the channel closes.
+pub async fn start_persistence_loop(db_client: DBClient, mut logs_rx: mpsc::Receiver<LogMessage>) {
+    persistence_loop(
+        db_client,
+        &mut logs_rx,
+        Duration::from_millis(CACHE_PERSISTENCE_INTERVAL_MS),
     )
-    .await?;
+    .await
+}
+
+async fn persistence_loop(
+    db_client: DBClient,
+    logs_rx: &mut mpsc::Receiver<LogMessage>,
+    flush_every: Duration,
+) {
+    let mut buffer: Vec<LogMessage> = Vec::new();
+    let mut ticker = interval(flush_every);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker.tick().await; // first tick is immediate
     loop {
-        let log_msg = cdktr_result(logs_sub_socket.recv().await)?;
-        logs_queue.put(LogMessage::try_from(log_msg)?).await
+        tokio::select! {
+            msg = logs_rx.recv() => match msg {
+                Some(msg) => buffer.push(msg),
+                None => {
+                    flush(&db_client, &mut buffer).await;
+                    break;
+                }
+            },
+            _ = ticker.tick() => flush(&db_client, &mut buffer).await,
+        }
     }
 }
 
-pub async fn start_persistence_loop(db_client: DBClient, mut logs_queue: AsyncQueue<LogMessage>) {
-    loop {
-        sleep_until(Instant::now() + Duration::from_millis(CACHE_PERSISTENCE_INTERVAL_MS)).await;
-        let logs_to_persist = logs_queue.dump().await;
-        match persist_cache(&db_client, logs_to_persist).await {
-            Ok(()) => (),
-            Err(failed_batch) => {
-                logs_queue.put_front_multiple(failed_batch).await;
-                warn!("Failed to persist logs to db - will retry on next interval")
-                //
-            }
-        }
+async fn flush(db_client: &DBClient, buffer: &mut Vec<LogMessage>) {
+    if buffer.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(buffer);
+    if let Err(failed_batch) = persist_cache(db_client, batch).await {
+        warn!("Failed to persist logs to db - will retry on next interval");
+        // keep the failed batch first so ordering is preserved
+        *buffer = failed_batch;
     }
 }
 
@@ -59,10 +75,41 @@ mod tests {
     use super::*;
     use cdktr_db::DBClient;
 
+    fn msg(payload: &str, ts: u64) -> LogMessage {
+        LogMessage::new(
+            "wf".to_string(),
+            "wf_name".to_string(),
+            "wf_ins".to_string(),
+            "task".to_string(),
+            "task_ins".to_string(),
+            ts,
+            "INFO".to_string(),
+            payload.to_string(),
+        )
+    }
+
+    /// Everything received is written, at the latest when the channel closes.
+    #[tokio::test]
+    async fn test_persistence_loop_flushes() {
+        let db_client = DBClient::new(None).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        for i in 0..5 {
+            tx.send(msg(&format!("m{i}"), i)).await.unwrap();
+        }
+        drop(tx);
+        persistence_loop(db_client.clone(), &mut rx, Duration::from_secs(3600)).await;
+        let n: i64 = db_client
+            .lock_inner_client()
+            .await
+            .query_row("SELECT count(*) FROM logstore", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 5);
+    }
+
     #[tokio::test]
     async fn test_persist_cache() {
         let db_client = DBClient::new(None).unwrap();
-        let mut q = AsyncQueue::new();
+        let mut q = cdktr_core::utils::data_structures::AsyncQueue::new();
 
         let msg1 = LogMessage::new(
             "test_workflow_id".to_string(),

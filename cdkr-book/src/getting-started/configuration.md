@@ -27,3 +27,6 @@ cdktr config list
 | `CDKTR_DB_PATH` | Path to the main database for the principal instance | `$HOME/.cdktr/app.db` |
 | `CDKTR_TUI_STATUS_REFRESH_INTERVAL_MS` | TUI refresh interval for principal status checks (milliseconds) | `1000` |
 | `CDKTR_AGENT_HEARTBEAT_TIMEOUT_MS` | Agent heartbeat timeout - workflows marked as CRASHED if no heartbeat within this duration (milliseconds) | `30000` |
+| `CDKTR_WORKFLOW_LEASE_TIMEOUT_MS` | How long an agent has to report a fetched workflow as RUNNING before it is re-queued (milliseconds) | `30000` |
+| `CDKTR_REQUEUE_CRASHED_WORKFLOWS` | Re-queue workflows whose agent timed out (`1`) or only mark them CRASHED (`0`) | `1` |
+| `CDKTR_MAX_CRASH_REQUEUES` | Maximum times in a row a workflow is re-queued after its agent timed out | `3` |

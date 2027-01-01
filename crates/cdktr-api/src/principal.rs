@@ -17,7 +17,11 @@ pub enum PrincipalAPI {
     /// work queue to be picked up by a agent worker.
     /// Args:
     ///     task_id: String
-    RunTask(String),
+    ///     request_token (optional): unique token for this run request. If a
+    ///         request with the same token was already accepted, the duplicate
+    ///         is acknowledged but not queued again, making the call safe to retry.
+    ///         Use [`PrincipalAPI::run_task`] to get one filled in.
+    RunTask(String, Option<String>),
     /// Allows an agent to register itself with the principal
     /// can register its presence. If the agent
     /// is already registered then this behaves in a similar way to
@@ -66,6 +70,17 @@ pub enum PrincipalAPI {
     GetRegisteredAgents,
 }
 
+impl PrincipalAPI {
+    /// A `RunTask` request with a fresh request token, so it can be retried
+    /// without queueing the workflow twice.
+    pub fn run_task(workflow_id: impl Into<String>) -> Self {
+        Self::RunTask(
+            workflow_id.into(),
+            Some(cdktr_core::utils::new_request_token()),
+        )
+    }
+}
+
 impl TryFrom<ZMQArgs> for PrincipalAPI {
     type Error = GenericError;
     fn try_from(mut args: ZMQArgs) -> Result<Self, Self::Error> {
@@ -77,7 +92,11 @@ impl TryFrom<ZMQArgs> for PrincipalAPI {
         match msg_type.as_str() {
             "PING" => Ok(Self::Ping),
             "LSWORKFLOWS" => Ok(Self::ListWorkflowStore),
-            "RUNTASK" => Ok(Self::RunTask(helpers::create_run_task_payload(args)?)),
+            "RUNTASK" => {
+                let task_id = helpers::create_run_task_payload(&mut args)?;
+                let token = args.next().filter(|t| !t.is_empty());
+                Ok(Self::RunTask(task_id, token))
+            }
             "REGISTERAGENT" => match args.next() {
                 Some(agent_id) => Ok(Self::RegisterAgent(agent_id)),
                 None => Err(GenericError::ParseError("Missing arg AGENT_ID".to_string())),
@@ -257,7 +276,8 @@ impl API for PrincipalAPI {
     fn to_string(&self) -> String {
         match self {
             Self::Ping => "PING".to_string(),
-            Self::RunTask(task_id) => format!("RUNTASK\x01{task_id}"),
+            Self::RunTask(task_id, None) => format!("RUNTASK\x01{task_id}"),
+            Self::RunTask(task_id, Some(token)) => format!("RUNTASK\x01{task_id}\x01{token}"),
             Self::ListWorkflowStore => "LSWORKFLOWS".to_string(),
             Self::RegisterAgent(agent_id) => {
                 format!("REGISTERAGENT\x01{agent_id}")
@@ -330,7 +350,7 @@ impl Into<ZmqMessage> for PrincipalAPI {
 mod helpers {
     use cdktr_core::{exceptions::GenericError, models::ZMQArgs};
 
-    pub fn create_run_task_payload(mut args: ZMQArgs) -> Result<String, GenericError> {
+    pub fn create_run_task_payload(args: &mut ZMQArgs) -> Result<String, GenericError> {
         let task_id = if let Some(task_id) = args.next() {
             task_id
         } else {
@@ -356,6 +376,27 @@ mod helpers {
 mod tests {
     use super::PrincipalAPI;
     use zeromq::ZmqMessage;
+
+    #[test]
+    fn test_run_task_roundtrip() {
+        let with_token = PrincipalAPI::RunTask("wf".to_string(), Some("tok".to_string()));
+        let msg: ZmqMessage = with_token.into();
+        match PrincipalAPI::try_from(msg).unwrap() {
+            PrincipalAPI::RunTask(id, tok) => {
+                assert_eq!(id, "wf");
+                assert_eq!(tok.as_deref(), Some("tok"));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        // old clients send no token
+        match PrincipalAPI::try_from(ZmqMessage::from("RUNTASK\x01wf")).unwrap() {
+            PrincipalAPI::RunTask(id, tok) => {
+                assert_eq!(id, "wf");
+                assert_eq!(tok, None);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
 
     #[test]
     fn test_principal_req_from_zmq_str() {
