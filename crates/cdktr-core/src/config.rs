@@ -70,3 +70,16 @@ pub static CDKTR_REQUEUE_CRASHED_WORKFLOWS: usize = 1;
 /// out. Stops a workflow that kills its agent from being retried forever. The
 /// count resets when a run of the workflow finishes (COMPLETED or FAILED).
 pub static CDKTR_MAX_CRASH_REQUEUES: usize = 3;
+
+/// Maximum number of workflows waiting on the principal's task queue. RunTask
+/// requests are rejected while it is full. Re-queued workflows are exempt, since
+/// they were already accepted once.
+pub static CDKTR_MAX_QUEUED_WORKFLOWS: usize = 10_000;
+
+/// Maximum number of log messages an agent buffers for the principal. If it
+/// fills up during an outage the oldest messages are dropped.
+pub static CDKTR_AGENT_LOG_BUFFER_SIZE: usize = 10_000;
+
+/// Maximum number of log rows the principal returns in one QueryLogs response.
+/// Clients read larger results page by page.
+pub static CDKTR_LOG_QUERY_MAX_ROWS: usize = 10_000;

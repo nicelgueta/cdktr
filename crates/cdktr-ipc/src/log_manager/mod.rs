@@ -5,7 +5,7 @@ pub mod model;
 pub mod persister;
 pub mod publisher;
 
-pub use db_helpers::read_logs;
+pub use db_helpers::{LogCursor, read_logs};
 
 #[cfg(test)]
 mod tests {
@@ -15,7 +15,10 @@ mod tests {
     use tokio::task::JoinSet;
 
     use super::{
-        client::LogsClient, manager::LogManager, model::LogMessage, publisher::LogsPublisher,
+        client::LogsClient,
+        manager::LogManager,
+        model::LogMessage,
+        publisher::{LogShipper, LogsPublisher},
     };
 
     fn get_time() -> i64 {
@@ -104,12 +107,12 @@ mod tests {
 
         join_set.spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let push_socket = LogsPublisher::connect().await.unwrap();
-            let mut logs_publisher = LogsPublisher::new(
+            let shipper = LogShipper::connect().await.unwrap();
+            let logs_publisher = LogsPublisher::new(
                 test_workflow_id.to_string(),
                 test_workflow_name.to_string(),
                 test_workflow_instance_id.to_string(),
-                push_socket,
+                shipper.clone(),
             );
             let _ = logs_publisher
                 .pub_msg(
@@ -127,6 +130,7 @@ mod tests {
                     "test message 2",
                 )
                 .await;
+            assert!(shipper.flush(Duration::from_secs(2)).await);
             Ok(())
         });
         tokio::time::sleep(Duration::from_secs(3)).await;

@@ -46,6 +46,8 @@ pub struct PrincipalState {
     /// workflow_id -> times re-queued after a crash since a run last finished
     pub crash_requeues: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     pub lease_timeout: Duration,
+    /// RunTask is rejected while this many workflows are queued
+    pub max_queued_workflows: usize,
 }
 
 impl PrincipalState {
@@ -61,6 +63,7 @@ impl PrincipalState {
             leases: Arc::new(std::sync::Mutex::new(Vec::new())),
             run_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             crash_requeues: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            max_queued_workflows: get_cdktr_setting!(CDKTR_MAX_QUEUED_WORKFLOWS, usize),
             lease_timeout: Duration::from_millis(get_cdktr_setting!(
                 CDKTR_WORKFLOW_LEASE_TIMEOUT_MS,
                 usize

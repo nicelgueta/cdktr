@@ -94,7 +94,8 @@ class Principal:
         end_timestamp_ms: Optional[int] = None,
         workflow_id: Optional[str] = None,
         workflow_instance_id: Optional[str] = None,
-        verbose: bool = False
+        verbose: bool = False,
+        limit: Optional[int] = None
     ) -> Result:
         """
         Query logs from the database.
@@ -105,6 +106,8 @@ class Principal:
             workflow_id: Optional workflow ID to filter logs.
             workflow_instance_id: Optional workflow instance ID to filter logs.
             verbose: Whether to include verbose log details. Defaults to False.
+            limit: Optional maximum number of entries, starting from the oldest
+                in the time range. Returns all if not set.
 
         Returns:
             Result with payload containing JSON array of log entries.

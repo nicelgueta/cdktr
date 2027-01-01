@@ -4,6 +4,23 @@ use zeromq::ZmqMessage;
 
 use cdktr_core::models::ZMQArgs;
 
+/// Asks QueryLogs for one page of results
+#[derive(Clone, PartialEq, Debug)]
+pub struct LogPageRequest {
+    /// Maximum rows to return. The principal may return fewer.
+    pub limit: usize,
+    /// `next_cursor` of the previous page; `None` for the first page
+    pub cursor: Option<String>,
+}
+
+/// One page of stored logs
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct LogPage {
+    pub logs: Vec<String>,
+    /// Pass back to get the next page; `None` if this is the last
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub agent_id: String,

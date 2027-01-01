@@ -54,14 +54,13 @@ One of cdktr's most robust features is its resilience to temporary network failu
 
 ### Buffered Log Publishing
 
-Agents publish task logs using a log publisher component that implements a **local buffering queue**. When a task generates log output:
+Each agent has one log shipper: a bounded in-memory buffer shared by all its tasks, and a background task that sends the buffered messages to the principal's log listener over a ZeroMQ PUSH socket.
 
-1. The log message is sent to the principal's log listener via ZeroMQ PUB socket
-2. If the send fails (principal unreachable, network partition, etc.), the message is **automatically queued in a local buffer** within the agent
-3. On the next log message, the publisher attempts to clear the buffered messages first
-4. If the connection has been restored, buffered messages are sent before new ones
+1. Tasks add log messages to the buffer and carry on; they never wait on the network
+2. If the connection is lost, the shipper reconnects in the background, waiting a little longer between attempts, while messages collect in the buffer
+3. Once reconnected, buffered messages are sent in order before new ones
 
-This ensures that **no log data is lost** even during temporary connection issues. Tasks continue executing and their output is preserved locally until the principal becomes reachable again.
+The buffer holds `CDKTR_AGENT_LOG_BUFFER_SIZE` messages (default 10,000). If it fills up during an outage the **oldest messages are dropped**, and the agent logs how many were lost. If it fills up while connected, tasks are slowed down instead, so nothing is dropped.
 
 ### Graceful Degradation
 

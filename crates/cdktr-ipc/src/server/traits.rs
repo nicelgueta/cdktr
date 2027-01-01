@@ -284,6 +284,53 @@ mod tests {
         );
     }
 
+    /// A peer can vanish without the socket reporting it. One unanswered
+    /// request must be enough to make the connection reconnect.
+    #[tokio::test]
+    async fn test_connection_recovers_after_peer_goes_silent() {
+        use cdktr_core::zmq_helpers::PrincipalConnection;
+        let port = free_port();
+        tokio::spawn(async move { EchoServer.start("127.0.0.1", port).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // a proxy whose first connection goes silent, but stays open, on demand
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port() as usize;
+        let (silence, silenced) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut silenced = Some(silenced);
+            while let Ok((mut client, _)) = listener.accept().await {
+                let silenced = silenced.take();
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(("127.0.0.1", port as u16))
+                        .await
+                        .unwrap();
+                    let forward = tokio::io::copy_bidirectional(&mut client, &mut server);
+                    match silenced {
+                        Some(silenced) => {
+                            tokio::select! { _ = forward => return, _ = silenced => {} }
+                            std::future::pending::<()>().await
+                        }
+                        None => {
+                            let _ = forward.await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let conn = PrincipalConnection::new("127.0.0.1", proxy_port);
+        conn.request(ZmqMessage::from("one")).await.unwrap();
+        silence.send(()).unwrap();
+        let lost = conn.request(ZmqMessage::from("two")).await;
+        assert!(matches!(lost, Err(GenericError::ZMQTimeoutError)));
+        let reply = conn.request(ZmqMessage::from("three")).await.unwrap();
+        assert_eq!(
+            ClientResponseMessage::from(reply),
+            ClientResponseMessage::SuccessWithPayload("three".to_string())
+        );
+    }
+
     /// In-process requests are served by the same loop.
     #[tokio::test]
     async fn test_in_process_requests() {

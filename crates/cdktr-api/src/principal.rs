@@ -1,3 +1,4 @@
+use super::models::LogPageRequest;
 use super::traits::{API, APIMeta};
 use zeromq::ZmqMessage;
 
@@ -57,12 +58,16 @@ pub enum PrincipalAPI {
     ///     workflow_instance_id (optional): filter results by a specific workflow instance.
     ///         returns any if not set.
     ///     verbose: Full instance names in logs
+    ///     page (optional): read one page at a time. The response is then a
+    ///         [`LogPage`](crate::models::LogPage) rather than a plain list. Use
+    ///         [`query_logs_paged`](crate::query_logs_paged) to read all pages.
     QueryLogs(
         Option<u64>,
         Option<u64>,
         Option<String>,
         Option<String>,
         bool,
+        Option<LogPageRequest>,
     ),
     /// Get recent workflow status updates (last 10 workflows)
     GetRecentWorkflowStatuses,
@@ -201,6 +206,7 @@ impl TryFrom<ZMQArgs> for PrincipalAPI {
                                                     Some(v) => v.len() > 0,
                                                     None => false,
                                                 },
+                                                helpers::parse_log_page(&mut args)?,
                                             ))
                                         }
                                         None => Err(GenericError::ParseError(
@@ -303,9 +309,9 @@ impl API for PrincipalAPI {
             Self::FetchWorkflow(agent_id) => {
                 format!("FETCHWORKFLOW\x01{agent_id}")
             }
-            Self::QueryLogs(end_ts, start_ts, wf_id, wf_ins_id, verbose) => {
+            Self::QueryLogs(end_ts, start_ts, wf_id, wf_ins_id, verbose, page) => {
                 format!(
-                    "QUERYLOGS\x01{}\x01{}\x01{}\x01{}\x01{}",
+                    "QUERYLOGS\x01{}\x01{}\x01{}\x01{}\x01{}{}",
                     if let Some(ts) = end_ts {
                         ts.to_string()
                     } else {
@@ -318,7 +324,12 @@ impl API for PrincipalAPI {
                     },
                     wf_id.clone().unwrap_or("".to_string()),
                     wf_ins_id.clone().unwrap_or("".to_string()),
-                    if *verbose { "v" } else { "" }
+                    if *verbose { "v" } else { "" },
+                    match page {
+                        Some(p) =>
+                            format!("\x01{}\x01{}", p.limit, p.cursor.as_deref().unwrap_or("")),
+                        None => "".to_string(),
+                    }
                 )
             }
             Self::GetRecentWorkflowStatuses => "GETRECENTSTATUSES".to_string(),
@@ -348,7 +359,22 @@ impl Into<ZmqMessage> for PrincipalAPI {
 }
 
 mod helpers {
+    use crate::models::LogPageRequest;
     use cdktr_core::{exceptions::GenericError, models::ZMQArgs};
+
+    /// Optional trailing LIMIT and CURSOR arguments of QUERYLOGS
+    pub fn parse_log_page(args: &mut ZMQArgs) -> Result<Option<LogPageRequest>, GenericError> {
+        let limit = match args.next().filter(|l| !l.is_empty()) {
+            Some(l) => l
+                .parse()
+                .map_err(|_| GenericError::ParseError("Not a valid LIMIT".to_string()))?,
+            None => return Ok(None),
+        };
+        Ok(Some(LogPageRequest {
+            limit,
+            cursor: args.next().filter(|c| !c.is_empty()),
+        }))
+    }
 
     pub fn create_run_task_payload(args: &mut ZMQArgs) -> Result<String, GenericError> {
         let task_id = if let Some(task_id) = args.next() {
@@ -376,6 +402,35 @@ mod helpers {
 mod tests {
     use super::PrincipalAPI;
     use zeromq::ZmqMessage;
+
+    #[test]
+    fn test_query_logs_page_roundtrip() {
+        use crate::models::LogPageRequest;
+        let pages = [
+            None,
+            Some(LogPageRequest {
+                limit: 5,
+                cursor: None,
+            }),
+            Some(LogPageRequest {
+                limit: 5,
+                cursor: Some("1:2:3".to_string()),
+            }),
+        ];
+        for page in pages {
+            for verbose in [true, false] {
+                let msg: ZmqMessage =
+                    PrincipalAPI::QueryLogs(None, None, None, None, verbose, page.clone()).into();
+                match PrincipalAPI::try_from(msg).unwrap() {
+                    PrincipalAPI::QueryLogs(_, _, _, _, v, p) => {
+                        assert_eq!(v, verbose);
+                        assert_eq!(p, page);
+                    }
+                    other => panic!("unexpected {:?}", other),
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_run_task_roundtrip() {

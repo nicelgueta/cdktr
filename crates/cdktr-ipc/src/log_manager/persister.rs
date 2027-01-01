@@ -9,19 +9,33 @@ use tokio::time::{MissedTickBehavior, interval};
 // write logs to the database every 30 seconds
 static CACHE_PERSISTENCE_INTERVAL_MS: u64 = 30_000;
 
+/// Limits on the persister's in-memory buffer
+struct BufferLimits {
+    /// write as soon as this many messages are waiting
+    flush_at: usize,
+    /// when writes keep failing, drop the oldest messages beyond this many
+    max: usize,
+}
+const BUFFER_LIMITS: BufferLimits = BufferLimits {
+    flush_at: 10_000,
+    max: 100_000,
+};
+
 /// Capacity of the channel from the log manager to the persister. When full,
 /// the log manager waits rather than dropping log lines.
 pub const PERSIST_CHANNEL_CAPACITY: usize = 10_000;
 
 /// Buffer log messages received from the log manager and write them to the
-/// database every `CACHE_PERSISTENCE_INTERVAL_MS`. A batch that fails to write
-/// is kept, in order, ahead of newer messages for the next attempt. Flushes
-/// what it has when the channel closes.
+/// database every `CACHE_PERSISTENCE_INTERVAL_MS`, or sooner if many are waiting.
+/// A batch that fails to write is kept, in order, ahead of newer messages for
+/// the next attempt; if writes keep failing the oldest messages are eventually
+/// dropped. Flushes what it has when the channel closes.
 pub async fn start_persistence_loop(db_client: DBClient, mut logs_rx: mpsc::Receiver<LogMessage>) {
     persistence_loop(
         db_client,
         &mut logs_rx,
         Duration::from_millis(CACHE_PERSISTENCE_INTERVAL_MS),
+        BUFFER_LIMITS,
     )
     .await
 }
@@ -30,35 +44,52 @@ async fn persistence_loop(
     db_client: DBClient,
     logs_rx: &mut mpsc::Receiver<LogMessage>,
     flush_every: Duration,
+    limits: BufferLimits,
 ) {
     let mut buffer: Vec<LogMessage> = Vec::new();
     let mut ticker = interval(flush_every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticker.tick().await; // first tick is immediate
+    // after a failed write, wait for the next tick instead of retrying on every message
+    let mut last_write_ok = true;
     loop {
         tokio::select! {
             msg = logs_rx.recv() => match msg {
-                Some(msg) => buffer.push(msg),
+                Some(msg) => {
+                    buffer.push(msg);
+                    if last_write_ok && buffer.len() >= limits.flush_at {
+                        last_write_ok = flush(&db_client, &mut buffer).await;
+                    }
+                    if buffer.len() > limits.max {
+                        // drop a chunk at a time so this stays cheap per message
+                        let n = (limits.max / 10).max(1);
+                        buffer.drain(..n);
+                        warn!("Log database writes keep failing - dropped the {n} oldest log messages");
+                    }
+                }
                 None => {
                     flush(&db_client, &mut buffer).await;
                     break;
                 }
             },
-            _ = ticker.tick() => flush(&db_client, &mut buffer).await,
+            _ = ticker.tick() => last_write_ok = flush(&db_client, &mut buffer).await,
         }
     }
 }
 
-async fn flush(db_client: &DBClient, buffer: &mut Vec<LogMessage>) {
+/// Returns false if the write failed, in which case the messages stay in `buffer`.
+async fn flush(db_client: &DBClient, buffer: &mut Vec<LogMessage>) -> bool {
     if buffer.is_empty() {
-        return;
+        return true;
     }
     let batch = std::mem::take(buffer);
     if let Err(failed_batch) = persist_cache(db_client, batch).await {
         warn!("Failed to persist logs to db - will retry on next interval");
         // keep the failed batch first so ordering is preserved
         *buffer = failed_batch;
+        return false;
     }
+    true
 }
 
 pub async fn persist_cache(
@@ -97,13 +128,89 @@ mod tests {
             tx.send(msg(&format!("m{i}"), i)).await.unwrap();
         }
         drop(tx);
-        persistence_loop(db_client.clone(), &mut rx, Duration::from_secs(3600)).await;
+        persistence_loop(
+            db_client.clone(),
+            &mut rx,
+            Duration::from_secs(3600),
+            BUFFER_LIMITS,
+        )
+        .await;
         let n: i64 = db_client
             .lock_inner_client()
             .await
             .query_row("SELECT count(*) FROM logstore", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 5);
+    }
+
+    async fn stored(db_client: &DBClient) -> Vec<String> {
+        let cnxn = db_client.lock_inner_client().await;
+        let mut stmt = cnxn
+            .prepare("SELECT payload FROM logstore ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// A large burst is written without waiting for the interval.
+    #[tokio::test]
+    async fn test_persistence_loop_flushes_by_size() {
+        let db_client = DBClient::new(None).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let db = db_client.clone();
+        tokio::spawn(async move {
+            let limits = BufferLimits {
+                flush_at: 3,
+                max: 100,
+            };
+            persistence_loop(db, &mut rx, Duration::from_secs(3600), limits).await
+        });
+        for i in 0..3 {
+            tx.send(msg(&format!("m{i}"), i)).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stored(&db_client).await.len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("burst was not flushed");
+    }
+
+    /// While writes fail the buffer is capped, and the newest messages are
+    /// written in order once the database recovers.
+    #[tokio::test]
+    async fn test_persistence_loop_is_bounded_while_writes_fail() {
+        let db_client = DBClient::new(None).unwrap();
+        let rename = async |from: &str, to: &str| {
+            db_client
+                .lock_inner_client()
+                .await
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap()
+        };
+        rename("logstore", "gone").await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let db = db_client.clone();
+        let handle = tokio::spawn(async move {
+            let limits = BufferLimits {
+                flush_at: 5,
+                max: 20,
+            };
+            persistence_loop(db, &mut rx, Duration::from_secs(3600), limits).await
+        });
+        for i in 0..50 {
+            tx.send(msg(&format!("m{i}"), i)).await.unwrap();
+        }
+        rename("gone", "logstore").await;
+        drop(tx);
+        handle.await.unwrap();
+        let rows = stored(&db_client).await;
+        assert!(rows.len() <= 20, "kept {} messages", rows.len());
+        let expected: Vec<String> = (50 - rows.len()..50).map(|i| format!("m{i}")).collect();
+        assert_eq!(rows, expected);
     }
 
     #[tokio::test]

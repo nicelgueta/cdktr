@@ -99,7 +99,7 @@ impl Server<PrincipalAPI> for PrincipalServer {
                 helpers::touch_agent(&state.live_agents, &agent_id).await;
                 helpers::handle_fetch_task(state, agent_id).await
             }
-            PrincipalAPI::QueryLogs(end_ts, start_ts, wf_id, wf_ins_id, verbose) => {
+            PrincipalAPI::QueryLogs(end_ts, start_ts, wf_id, wf_ins_id, verbose, page) => {
                 return Dispatch::Deferred(Box::pin(helpers::handle_query_logs(
                     state.db_client.clone(),
                     end_ts,
@@ -107,6 +107,7 @@ impl Server<PrincipalAPI> for PrincipalServer {
                     wf_id,
                     wf_ins_id,
                     verbose,
+                    page,
                 )));
             }
             PrincipalAPI::GetRecentWorkflowStatuses => {

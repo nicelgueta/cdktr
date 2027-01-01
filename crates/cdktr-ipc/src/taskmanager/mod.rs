@@ -13,10 +13,9 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
-use zeromq::PushSocket;
 
 use crate::client::PrincipalClient;
-use crate::log_manager::publisher::LogsPublisher;
+use crate::log_manager::publisher::{LogShipper, LogsPublisher};
 mod task_tracker;
 
 const WAIT_TASK_SLEEP_INTERVAL_MS: Duration = Duration::from_millis(500);
@@ -93,7 +92,7 @@ pub struct TaskManager {
     workflow_slots: Arc<Semaphore>,
     principal_client: PrincipalClient,
     name_gen: Arc<Mutex<EternalSlugGenerator>>,
-    logs_socket: Arc<Mutex<PushSocket>>,
+    log_shipper: LogShipper,
 }
 
 impl TaskManager {
@@ -102,8 +101,8 @@ impl TaskManager {
         max_concurrent_workflows: usize,
     ) -> Result<Self, GenericError> {
         let principal_client = PrincipalClient::new(instance_id.clone());
-        let logs_socket = LogsPublisher::connect().await.map_err(|e| {
-            error!("Failed to connect logs PUSH socket to principal: {}", e);
+        let log_shipper = LogShipper::connect().await.map_err(|e| {
+            error!("Failed to connect to the principal's log manager: {}", e);
             e
         })?;
         Ok(Self {
@@ -112,7 +111,7 @@ impl TaskManager {
             workflow_slots: Arc::new(Semaphore::new(max_concurrent_workflows)),
             principal_client,
             name_gen: Arc::new(Mutex::new(EternalSlugGenerator::new(2).unwrap())),
-            logs_socket,
+            log_shipper,
         })
     }
 
@@ -156,6 +155,9 @@ impl TaskManager {
                 );
                 sleep(Duration::from_secs(10)).await;
             }
+            if !self.log_shipper.flush(Duration::from_secs(5)).await {
+                warn!("Stopping with task logs that could not be sent to the principal");
+            }
             Err(e)
         } else {
             Ok(())
@@ -176,7 +178,7 @@ impl TaskManager {
                 .acquire_owned()
                 .await
                 .expect("workflow slot semaphore is never closed");
-            let logs_socket = self.logs_socket.clone();
+            let log_shipper = self.log_shipper.clone();
             let workflow: cdktr_workflow::Workflow = match self
                 .principal_client
                 .wait_next_workflow(WAIT_TASK_SLEEP_INTERVAL_MS)
@@ -336,16 +338,14 @@ impl TaskManager {
                     };
                     // need to spawn the reading of the logs of the run task in order to free this thread
                     // to go back to looking at the queue
-                    let mut logs_pub = LogsPublisher::new(
+                    let logs_pub = LogsPublisher::new(
                         workflow.id().clone(),
                         workflow.name().clone(),
                         workflow_instance_id.clone(),
-                        logs_socket.clone(),
+                        log_shipper.clone(),
                     );
                     read_handles.spawn(async move {
-                        let mut task_logger = logs_pub
-                            .get_task_logger(&task_name, &task_execution_id)
-                            .await;
+                        let task_logger = logs_pub.get_task_logger(&task_name, &task_execution_id);
                         // drain both streams together: reading one to EOF first would
                         // let the other's channel fill and stall the child process
                         while let Some(output) = task_exe.next_output().await {

@@ -1,4 +1,4 @@
-use cdktr_api::{PrincipalAPI, models::ClientResponseMessage};
+use cdktr_api::{LogQuery, PrincipalAPI, models::ClientResponseMessage, query_logs_paged};
 use cdktr_core::{exceptions::GenericError, zmq_helpers::PrincipalConnection};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -91,6 +91,18 @@ fn json_value_to_python(py: Python, value: JsonValue) -> PyResult<PyObject> {
 }
 
 impl Result {
+    fn from_error(e: GenericError) -> Self {
+        let e = match e {
+            GenericError::ZMQTimeoutError => GenericError::PrincipalTimeoutError,
+            other => other,
+        };
+        Result {
+            success: false,
+            error: Some(e.to_string()),
+            payload: None,
+        }
+    }
+
     fn from_response_with_py(py: Python, msg: ClientResponseMessage) -> PyResult<Self> {
         match msg {
             ClientResponseMessage::Success | ClientResponseMessage::Pong => Ok(Result {
@@ -139,17 +151,7 @@ impl Principal {
         });
         match response {
             Ok(reply) => Result::from_response_with_py(py, ClientResponseMessage::from(reply)),
-            Err(e) => {
-                let e = match e {
-                    GenericError::ZMQTimeoutError => GenericError::PrincipalTimeoutError,
-                    other => other,
-                };
-                Ok(Result {
-                    success: false,
-                    error: Some(e.to_string()),
-                    payload: None,
-                })
-            }
+            Err(e) => Ok(Result::from_error(e)),
         }
     }
 }
@@ -193,7 +195,7 @@ impl Principal {
     }
 
     /// Query logs from the database
-    #[pyo3(signature = (start_timestamp_ms=None, end_timestamp_ms=None, workflow_id=None, workflow_instance_id=None, verbose=false))]
+    #[pyo3(signature = (start_timestamp_ms=None, end_timestamp_ms=None, workflow_id=None, workflow_instance_id=None, verbose=false, limit=None))]
     fn query_logs(
         &self,
         py: Python,
@@ -202,17 +204,30 @@ impl Principal {
         workflow_id: Option<String>,
         workflow_instance_id: Option<String>,
         verbose: bool,
+        limit: Option<usize>,
     ) -> PyResult<Result> {
-        self.call(
-            py,
-            PrincipalAPI::QueryLogs(
-                end_timestamp_ms,
-                start_timestamp_ms,
-                workflow_id,
-                workflow_instance_id,
-                verbose,
-            ),
-        )
+        let query = LogQuery {
+            start_timestamp_ms,
+            end_timestamp_ms,
+            workflow_id,
+            workflow_instance_id,
+            verbose,
+            limit,
+        };
+        let connection = self.connection.clone();
+        let mut logs: Vec<String> = Vec::new();
+        let result = py.allow_threads(|| {
+            self.runtime
+                .block_on(query_logs_paged(&connection, query, |p| logs.extend(p)))
+        });
+        match result {
+            Ok(_) => Ok(Result {
+                success: true,
+                error: None,
+                payload: Some(logs.into_py(py)),
+            }),
+            Err(e) => Ok(Result::from_error(e)),
+        }
     }
 
     /// Get recent workflow statuses (last 10 workflows)

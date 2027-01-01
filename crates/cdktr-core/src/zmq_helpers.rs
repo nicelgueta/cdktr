@@ -373,6 +373,7 @@ async fn connection_actor(uri: String, mut rx: mpsc::Receiver<ConnectionRequest>
     let mut pending: HashMap<u64, (oneshot::Sender<Result<ZmqMessage, GenericError>>, Instant)> =
         HashMap::new();
     let mut next_id: u64 = 0;
+    let mut last_reply: Option<Instant> = None;
 
     loop {
         // wake exactly when the oldest in-flight request is due to time out
@@ -421,6 +422,7 @@ async fn connection_actor(uri: String, mut rx: mpsc::Receiver<ConnectionRequest>
             incoming = async { dealer.as_mut().expect("guarded").incoming.recv().await }, if dealer.is_some() => {
                 match incoming {
                     Some(Ok(mut reply)) => {
+                        last_reply = Some(Instant::now());
                         if reply.len() < 2 {
                             warn!("Discarding reply without a request id frame");
                             continue;
@@ -455,10 +457,20 @@ async fn connection_actor(uri: String, mut rx: mpsc::Receiver<ConnectionRequest>
                     .filter(|(_, (_, deadline))| *deadline <= now)
                     .map(|(id, _)| *id)
                     .collect();
+                // deadlines are all send time + request_timeout
+                let oldest_sent = next_deadline.map(|d| d - request_timeout);
                 for id in expired {
                     if let Some((reply_tx, _)) = pending.remove(&id) {
                         let _ = reply_tx.send(Err(GenericError::ZMQTimeoutError));
                     }
+                }
+                // Nothing at all received since the oldest request was sent: the
+                // peer is probably gone. A dead socket isn't reported on recv,
+                // and the first write to it can appear to succeed, so reconnect.
+                if last_reply < oldest_sent {
+                    warn!("No replies from {} - resetting connection", uri);
+                    fail_all(&mut pending, &GenericError::ZMQTimeoutError);
+                    dealer = None;
                 }
             }
         }

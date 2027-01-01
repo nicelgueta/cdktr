@@ -48,11 +48,11 @@ DuckDB is just great! Given your cdktr DB is just a single file, you can even op
 
 ### The Log Persistence Pipeline
 
-The principal runs a dedicated log persister service that subscribes to the same log stream as other consumers. This service receives logs from the pub/sub system and batches them for efficient database insertion. Rather than writing each log individually, the persister accumulates messages in an asynchronous queue and flushes them to the database every 30 seconds.
+The principal runs a dedicated log persister service, which the log manager feeds directly through an in-process channel. The persister batches logs for efficient database insertion. Rather than writing each log individually, the persister accumulates messages in memory and flushes them to the database every 30 seconds, or as soon as 10,000 are waiting.
 
 This batching strategy significantly improves write performance. Database insertions are one of the more expensive operations, and batching reduces the overhead by consolidating many individual writes into a single efficient bulk operation.
 
-If a database write fails—perhaps due to disk space issues or connection problems—the persister retains the failed batch in its queue and attempts to write it again on the next interval. This resilience ensures logs aren't lost even when the database experiences temporary issues.
+If a database write fails—perhaps due to disk space issues or connection problems—the persister retains the failed batch in its queue and attempts to write it again on the next interval. Up to 100,000 messages are kept this way; beyond that the oldest are dropped, with a warning, so a long database outage can't exhaust the principal's memory.
 
 ### The Logstore Schema
 
@@ -66,7 +66,7 @@ All log messages are stored in the `logstore` table with a straightforward schem
 - **level**: The log level (INFO, WARN, ERROR, etc.)
 - **payload**: The actual log message content
 
-This schema enables powerful queries. You can retrieve all logs for a specific workflow instance, find all ERROR-level logs across all executions, or analyze task performance by examining timestamp patterns. The database provides a `QueryLogs` API that accepts time ranges, workflow filters, and instance filters to retrieve exactly the logs you need.
+This schema enables powerful queries. You can retrieve all logs for a specific workflow instance, find all ERROR-level logs across all executions, or analyze task performance by examining timestamp patterns. The database provides a `QueryLogs` API that accepts time ranges, workflow filters, and instance filters to retrieve exactly the logs you need. Results are read page by page: the principal never returns more than `CDKTR_LOG_QUERY_MAX_ROWS` rows at once (default 10,000), and the CLI, TUI and Python client request further pages automatically.
 
 ## Workflow Execution State
 

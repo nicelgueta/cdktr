@@ -4,8 +4,9 @@ use crate::actions::Action;
 use crate::dispatcher::Dispatcher;
 use crate::stores::{LogViewerStore, WorkflowsStore};
 use cdktr_api::{
-    PrincipalAPI,
+    LogQuery, PrincipalAPI,
     models::{ClientResponseMessage, WorkflowStatusUpdate},
+    query_logs_paged,
 };
 use cdktr_core::{get_cdktr_setting, zmq_helpers::PrincipalConnection};
 use cdktr_ipc::log_manager::{client::LogsClient, model::LogMessage};
@@ -307,7 +308,10 @@ impl Effects {
     }
 }
 
-/// Query logs from the backend (ZMQ call to PrincipalAPI)
+/// Most log lines loaded into the log viewer by one query
+const MAX_LOG_LINES: usize = 50_000;
+
+/// Query logs from the backend (ZMQ calls to PrincipalAPI, one per page)
 async fn query_logs_from_backend(
     start_ts: u64,
     end_ts: u64,
@@ -315,21 +319,24 @@ async fn query_logs_from_backend(
     verbose: bool,
     connection: PrincipalConnection,
 ) -> Result<Vec<String>, String> {
-    let msg =
-        PrincipalAPI::QueryLogs(Some(end_ts), Some(start_ts), workflow_id, None, verbose).into();
-
-    match connection.request(msg).await {
-        Ok(zmq_m) => {
-            let payload = ClientResponseMessage::from(zmq_m).payload();
-            log::debug!("Got log query payload: {} bytes", payload.len());
-
-            match serde_json::from_str::<Vec<String>>(&payload) {
-                Ok(logs) => Ok(logs),
-                Err(e) => Err(format!("Failed to parse log data: {}", e)),
-            }
-        }
-        Err(e) => Err(format!("ZMQ request failed: {}", e)),
+    let query = LogQuery {
+        start_timestamp_ms: Some(start_ts),
+        end_timestamp_ms: Some(end_ts),
+        workflow_id,
+        workflow_instance_id: None,
+        verbose,
+        limit: Some(MAX_LOG_LINES),
+    };
+    let mut logs = Vec::new();
+    let more = query_logs_paged(&connection, query, |page| logs.extend(page))
+        .await
+        .map_err(|e| format!("Log query failed: {}", e))?;
+    if more {
+        logs.push(format!(
+            "[showing the first {MAX_LOG_LINES} lines - narrow the time range to see later ones]"
+        ));
     }
+    Ok(logs)
 }
 
 /// Fetch workflows from the backend (ZMQ call to PrincipalAPI)

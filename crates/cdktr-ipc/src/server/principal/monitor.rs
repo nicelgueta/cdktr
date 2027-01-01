@@ -231,6 +231,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_run_task_is_rejected_while_queue_is_full() {
+        let (mut state, dir) = state_with_workflow().await;
+        state.max_queued_workflows = 1;
+        let key = only_workflow_key(&state).await;
+        let (r1, _) = handle_run_task(&state, &key, None).await;
+        assert_eq!(r1, ClientResponseMessage::Success);
+        let token = Some("tok".to_string());
+        let (r2, _) = handle_run_task(&state, &key, token.clone()).await;
+        assert!(matches!(r2, ClientResponseMessage::ServerError(_)));
+        assert_eq!(state.task_queue.size().await, 1);
+
+        // the rejected request wasn't remembered, so it can be retried
+        state.task_queue.clone().get().await;
+        let (r3, _) = handle_run_task(&state, &key, token).await;
+        assert_eq!(r3, ClientResponseMessage::Success);
+        assert_eq!(state.task_queue.size().await, 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn test_duplicate_run_task_is_queued_once() {
         let (state, dir) = state_with_workflow().await;
         let wf_id = only_workflow_key(&state).await;

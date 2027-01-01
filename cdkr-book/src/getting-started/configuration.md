@@ -30,3 +30,6 @@ cdktr config list
 | `CDKTR_WORKFLOW_LEASE_TIMEOUT_MS` | How long an agent has to report a fetched workflow as RUNNING before it is re-queued (milliseconds) | `30000` |
 | `CDKTR_REQUEUE_CRASHED_WORKFLOWS` | Re-queue workflows whose agent timed out (`1`) or only mark them CRASHED (`0`) | `1` |
 | `CDKTR_MAX_CRASH_REQUEUES` | Maximum times in a row a workflow is re-queued after its agent timed out | `3` |
+| `CDKTR_MAX_QUEUED_WORKFLOWS` | Maximum workflows waiting on the task queue; further run requests are rejected | `10000` |
+| `CDKTR_AGENT_LOG_BUFFER_SIZE` | Maximum log messages an agent buffers; the oldest are dropped if it fills up during an outage | `10000` |
+| `CDKTR_LOG_QUERY_MAX_ROWS` | Maximum log rows the principal returns per response; clients page through larger results | `10000` |

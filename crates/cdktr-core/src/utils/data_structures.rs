@@ -36,6 +36,17 @@ impl<T> AsyncQueue<T> {
         queue.push_back(item);
     }
 
+    /// Puts an item on the queue unless it already holds `max_len` items, in
+    /// which case the item is handed back.
+    pub async fn try_put(&mut self, item: T, max_len: usize) -> Result<(), T> {
+        let mut queue = self.inner.lock().await;
+        if queue.len() >= max_len {
+            return Err(item);
+        }
+        queue.push_back(item);
+        Ok(())
+    }
+
     /// Puts a block of items on the queue
     pub async fn put_multiple<I>(&self, items: I)
     where
@@ -51,17 +62,6 @@ impl<T> AsyncQueue<T> {
     pub async fn put_front(&mut self, item: T) {
         let mut queue = self.inner.lock().await;
         queue.push_front(item);
-    }
-
-    // Puts a block of items at the front of the queue
-    pub async fn put_front_multiple<I>(&self, items: I)
-    where
-        I: IntoIterator<Item = T>,
-    {
-        let mut queue = self.inner.lock().await;
-        for item in items {
-            queue.push_front(item);
-        }
     }
 
     /// Checks whether the queue ois empty
@@ -249,6 +249,16 @@ mod tests {
         let item = queue.get().await;
         assert_eq!(item, Some(1));
         assert!(queue.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn test_async_queue_try_put_respects_limit() {
+        let mut queue: AsyncQueue<i32> = AsyncQueue::new();
+        assert_eq!(queue.try_put(1, 2).await, Ok(()));
+        assert_eq!(queue.try_put(2, 2).await, Ok(()));
+        assert_eq!(queue.try_put(3, 2).await, Err(3));
+        queue.get().await;
+        assert_eq!(queue.try_put(3, 2).await, Ok(()));
     }
 
     #[tokio::test]

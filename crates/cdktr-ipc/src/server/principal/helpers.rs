@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use cdktr_api::models::{AgentInfo, ClientResponseMessage, TaskStatusUpdate, WorkflowStatusUpdate};
+use cdktr_api::models::{
+    AgentInfo, ClientResponseMessage, LogPage, LogPageRequest, TaskStatusUpdate,
+    WorkflowStatusUpdate,
+};
 use cdktr_core::{
     exceptions::GenericError, get_cdktr_setting, models::AgentMeta, models::RunStatus,
     utils::data_structures::AgentRegistry,
@@ -12,10 +15,10 @@ use chrono::Utc;
 /// API module to provide all of the principal message handling
 /// utilities
 ///
-use log::{info, trace, warn};
+use log::{debug, info, trace, warn};
 
 use super::state::{PrincipalState, StatusRecord};
-use crate::log_manager::read_logs;
+use crate::log_manager::{LogCursor, read_logs};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -193,6 +196,10 @@ pub async fn handle_get_recent_workflow_statuses(db_client: DBClient) -> ClientR
 }
 
 /// Handler for log queries. Runs on the blocking pool with its own connection.
+///
+/// With `page`, responds with a [`LogPage`] of at most `page.limit` rows. Without
+/// it (older clients), responds with a plain list. Either way no more than
+/// `CDKTR_LOG_QUERY_MAX_ROWS` rows are read at once.
 pub async fn handle_query_logs(
     db_client: DBClient,
     end_ts: Option<u64>,
@@ -200,23 +207,50 @@ pub async fn handle_query_logs(
     workflow_id: Option<String>,
     workflow_instance_id: Option<String>,
     verbose: bool,
+    page: Option<LogPageRequest>,
 ) -> ClientResponseMessage {
-    info!("Fetching logs");
+    debug!("Fetching logs");
+    let max_rows = get_cdktr_setting!(CDKTR_LOG_QUERY_MAX_ROWS, usize).max(1);
+    let limit = page
+        .as_ref()
+        .map_or(max_rows, |p| p.limit.clamp(1, max_rows));
+    let cursor = match page.as_ref().and_then(|p| p.cursor.as_deref()) {
+        Some(c) => match c.parse::<LogCursor>() {
+            Ok(c) => Some(c),
+            Err(e) => return ClientResponseMessage::ClientError(e.to_string()),
+        },
+        None => None,
+    };
     match read_logs(
         db_client,
         start_ts,
         end_ts,
         workflow_id,
         workflow_instance_id,
+        limit,
+        cursor,
     )
     .await
     {
-        Ok(logs) => match serde_json::to_string(
-            &logs
-                .iter()
+        Ok((msgs, next)) => match {
+            let mut logs: Vec<String> = msgs
+                .into_iter()
                 .map(|l| if verbose { l.format_full() } else { l.format() })
-                .collect::<Vec<String>>(),
-        ) {
+                .collect();
+            if page.is_some() {
+                serde_json::to_string(&LogPage {
+                    logs,
+                    next_cursor: next.map(|c| c.to_string()),
+                })
+            } else {
+                if next.is_some() {
+                    logs.push(format!(
+                        "[output truncated at {limit} lines - narrow the query or upgrade the client to read more]"
+                    ));
+                }
+                serde_json::to_string(&logs)
+            }
+        } {
             Ok(str_result) => ClientResponseMessage::SuccessWithPayload(str_result),
             Err(e) => ClientResponseMessage::ServerError(format!(
                 "Failed to read logs from db: {}",
@@ -272,7 +306,19 @@ pub async fn handle_run_task(
     if let Some(wf) = state.workflows.get(workflow_id).await {
         info!("Staging task -> {}", &workflow_id);
         let mut queue = state.task_queue.clone();
-        queue.put(wf).await;
+        if queue.try_put(wf, state.max_queued_workflows).await.is_err() {
+            warn!(
+                "Task queue is full ({} workflows) - rejecting {workflow_id}",
+                state.max_queued_workflows
+            );
+            return (
+                ClientResponseMessage::ServerError(format!(
+                    "Task queue is full ({} workflows). Try again later",
+                    state.max_queued_workflows
+                )),
+                0,
+            );
+        }
         if let Some(token) = request_token {
             state.remember_run(token);
         }

@@ -87,7 +87,11 @@ impl EventListener for Scheduler {
                 sleep(poll_duration).await;
             };
             info!("Staging scheduled task: {}", &workflow_id);
-            self.run_workflow(&workflow_id).await?;
+            // one failed run (e.g. the task queue is full) must not end all
+            // scheduling; the workflow is tried again at its next run time
+            if let Err(e) = self.run_workflow(&workflow_id).await {
+                error!("Failed to start scheduled workflow {workflow_id}: {e}");
+            }
 
             // add the next run of the same workflow back to priority queue
             let mut state = self.state.lock().await;
@@ -298,6 +302,35 @@ tasks:
         );
         let yml_str = yaml.as_str();
         Workflow::new("fake/path.yml".to_string(), yml_str).unwrap()
+    }
+
+    /// A rejected run must not end scheduling.
+    #[tokio::test]
+    async fn test_scheduler_keeps_going_after_a_failed_run() {
+        let wf = get_workflow(Some("* * * * * *"), Some("2025-01-01T00:00:00+00:00"));
+        let store = serde_json::to_string(&HashMap::from([("wf1", wf)])).unwrap();
+        let (conn, mut rx) = PrincipalConnection::in_process(8);
+        let (run_tx, mut runs) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some((msg, reply)) = rx.recv().await {
+                let resp = match PrincipalAPI::try_from(msg).unwrap() {
+                    PrincipalAPI::RunTask(..) => {
+                        let _ = run_tx.send(()).await;
+                        ClientResponseMessage::ServerError("queue full".to_string())
+                    }
+                    _ => ClientResponseMessage::SuccessWithPayload(store.clone()),
+                };
+                let _ = reply.send(Ok(resp.into()));
+            }
+        });
+        let mut scheduler = Scheduler::new(conn).await.unwrap();
+        tokio::spawn(async move { scheduler.start_listening().await });
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(10), runs.recv())
+                .await
+                .expect("scheduler stopped after a failed run")
+                .unwrap();
+        }
     }
 
     #[tokio::test]
