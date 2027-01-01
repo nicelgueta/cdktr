@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "cdktr-cli"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "cdktr-api",
  "cdktr-core",
